@@ -21,18 +21,50 @@ SOFTWARE.
 */
 
 #include <stdint.h>
+#include <stm32.h>
 
-void __attribute__((weak)) default_handler(void) {
-    while (1u);
+#define APP_STR_(x) #x
+#define APP_STR(x) APP_STR_(x)
+
+/*
+Defined in hal.cpp: switches the board's gate drive off and waits for the
+watchdog to reset the chip.
+*/
+extern void hal_fault_stop(void) __attribute__((noreturn));
+extern uint32_t __stack;
+
+/*
+Every fault and unused interrupt vector lands here (the HAL overrides the
+vectors it uses with strong definitions). The handler must work whatever
+state the fault left behind, including a corrupted stack, so it is written
+without touching memory first: disable interrupts, clear TIM1 BDTR (MOE off,
+so the timer stops driving the bridge), reset the stack pointer, and only
+then call into C for the board-specific gate drive shutdown.
+
+Previously these vectors aliased a local "while (1)" loop. The HAL's handler
+that drives PWM low never replaced the aliases, so a HardFault left TIM1
+switching at its last duty cycle.
+*/
+void __attribute__((naked, noreturn, used)) app_unhandled_vector(void) {
+    __asm volatile (
+        "cpsid i\n\t"
+        "ldr r0, =" APP_STR(STM32_TIM1_BDTR) "\n\t"
+        "movs r1, #0\n\t"
+        "str r1, [r0]\n\t"
+        "ldr r0, =__stack\n\t"
+        "mov sp, r0\n\t"
+        "b hal_fault_stop\n\t"
+        ".ltorg\n\t"
+    );
 }
 
-void __attribute__ ((weak, alias ("default_handler")))
+void __attribute__ ((weak, alias ("app_unhandled_vector")))
 stm32_reserved(void);
 void __start(void) __attribute__ ((no_instrument_function));
 
 /* Function prototypes for each defined vector */
 #define UNUSED(x)
-#define VECTOR(x, y) void __attribute__ ((weak, alias ("default_handler"))) \
+#define VECTOR(x, y) void __attribute__ ((weak, alias ("app_unhandled_vector"))) \
                      x(void);
 
 /* Standard vectors */

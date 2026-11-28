@@ -556,8 +556,18 @@ void hal_reset(void) {
 }
 
 
+static void hal_bridge_off_from_fault_(void) {
+    /* MOE off, then EN_GATE low so the DRV8302 turns every FET off */
+    putreg32(getreg32(STM32_TIM1_BDTR) & ~ATIM_BDTR_MOE, STM32_TIM1_BDTR);
+    stm32_gpiowrite(GPIO_EN_GATE, 0u);
+}
+
+
 void hal_set_pwm_state(enum hal_pwm_state_t state) {
-    if (state == pwm_state_) {
+    if (fault_ && state == HAL_PWM_STATE_RUNNING) {
+        /* A latched hardware fault keeps the bridge off until reset */
+        return;
+    } else if (state == pwm_state_) {
         /* No change -- ignore */
     } else if (state == HAL_PWM_STATE_OFF) {
         /* Turn gate drives and timers off */

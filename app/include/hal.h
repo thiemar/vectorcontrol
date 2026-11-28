@@ -90,3 +90,6 @@ void hal_flash_protect(bool readonly);
 void hal_flash_erase(uint8_t *addr, size_t len);
 void hal_flash_write(uint8_t *addr, size_t len, const uint8_t *data);
 void hal_restart(void);
+/* Start the independent watchdog (about 0.5 s); kick it from the main loop */
+void hal_watchdog_start(void);
+void hal_watchdog_kick(void);

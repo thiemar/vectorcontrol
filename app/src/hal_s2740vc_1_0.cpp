@@ -130,6 +130,14 @@ extern const float hal_control_t_s =
     (float)((1 + hal_pwm_control_rate_div) / 2) / (float)hal_pwm_frequency_hz;
 
 
+/*
+Phase overcurrent trip level in ADC counts (offset-corrected, right-aligned
+12-bit): one count is hal_full_scale_current_a / 4096 amps.
+*/
+static const int32_t hal_phase_current_trip_lsb_ =
+    int32_t(BOARD_PHASE_CURRENT_TRIP_A * 4096.0f / hal_full_scale_current_a);
+
+
 #define HAL_ADC_PHASE_A_CHANNEL 1u
 #define HAL_ADC_PHASE_B_CHANNEL 2u
 #define HAL_ADC_PHASE_C_CHANNEL 3u
@@ -282,6 +290,20 @@ PERF_COUNT_START
     float temp, vbus, vbus_inv;
 
     hal_read_phase_shunts_(phase_current_lsb, prev_pwm_sector);
+
+    /*
+    The board has no hardware overcurrent protection, so check every sample:
+    a phase above the trip level switches the bridge off at once and latches
+    a fault, which keeps the controller stopped until reset.
+    */
+    if (protection_phase_overcurrent_lsb(phase_current_lsb[0],
+                                         phase_current_lsb[1],
+                                         hal_phase_current_trip_lsb_) &&
+            !fault_) {
+        putreg32(0u, STM32_TIM1_BDTR);
+        pwm_state_ = HAL_PWM_STATE_OFF;
+        fault_ = PROTECTION_FAULT_PHASE_OVERCURRENT;
+    }
 
     /*
     Clarke transformation for balanced systems
@@ -579,8 +601,12 @@ static bool hal_adc_periodic_() {
     the filter with the current value.
     */
     if (board_vbus_lsb_ > 0) {
-        board_vbus_lsb_ = (board_vbus_lsb_ * 63 +
-                           (adc_conversion_results_[0] << 7)) >> 6;
+        /*
+        8 ms time constant at 1 kHz (was 64 ms), so the regenerative braking
+        derating and the overvoltage trip see a rise in time to act.
+        */
+        board_vbus_lsb_ = (board_vbus_lsb_ * 7 +
+                           (adc_conversion_results_[0] << 7)) >> 3;
     } else {
         board_vbus_lsb_ = adc_conversion_results_[0] << 7;
     }
@@ -656,8 +682,20 @@ void hal_reset(void) {
 }
 
 
+static void hal_bridge_off_from_fault_(void) {
+    /*
+    MOE off: the timer stops driving PA8-10, which is the same state as
+    GPIO_PWMx_DISABLED (inputs) that the board starts in.
+    */
+    putreg32(0u, STM32_TIM1_BDTR);
+}
+
+
 void hal_set_pwm_state(enum hal_pwm_state_t state) {
-    if (state == pwm_state_) {
+    if (fault_ && state == HAL_PWM_STATE_RUNNING) {
+        /* A latched hardware fault keeps the bridge off until reset */
+        return;
+    } else if (state == pwm_state_) {
         /* No change -- ignore */
     } else if (state == HAL_PWM_STATE_OFF || state == HAL_PWM_STATE_LOW) {
         /* Clear BDTR to force all outputs low */

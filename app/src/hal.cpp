@@ -32,6 +32,7 @@ SOFTWARE.
 #include "svm.h"
 #include "perf.h"
 #include "shared.h"
+#include "protection.h"
 
 
 /* Hardware states */
@@ -66,6 +67,24 @@ static void hal_init_tim_();
 static void hal_init_adc_();
 static void hal_run_calibration_();
 static bool hal_adc_periodic_();
+/*
+Board-specific gate drive shutdown, safe to call from a fault handler with
+interrupts disabled: clears TIM1 MOE and, where the board has one, drops
+EN_GATE so the bridge coasts.
+*/
+static void hal_bridge_off_from_fault_(void);
+
+
+extern "C" void
+__attribute__((noreturn))
+hal_fault_stop(void) {
+    irqdisable();
+    hal_bridge_off_from_fault_();
+    pwm_state_ = HAL_PWM_STATE_OFF;
+
+    /* Wait here; the independent watchdog resets the chip. */
+    while (1);
+}
 
 
 void
@@ -76,8 +95,7 @@ __esc_assert_func (
     const char __attribute__((unused)) *func,
     const char __attribute__((unused)) *failedexpr
 ) {
-    hal_set_pwm_state(HAL_PWM_STATE_LOW);
-    while (1);
+    hal_fault_stop();
 }
 
 
@@ -86,11 +104,37 @@ extern "C" void sched_process_timer(void) {
 }
 
 
-extern "C" void
-__attribute__((noreturn))
-default_handler(void) {
-    hal_set_pwm_state(HAL_PWM_STATE_LOW);
-    while (1);
+/*
+Independent watchdog, reloading at 312 counts of the divided LSI clock:
+- F302: LSI about 40 kHz (30-50 kHz) / 64, so about 0.5 s (0.4-0.67 s);
+- F446: LSI about 32 kHz (17-47 kHz) / 128, so about 1.25 s (0.85-2.3 s),
+  longer because erasing the 16 KB parameter sector can take up to 0.8 s.
+Once started it cannot be stopped; a system reset (which is how the
+bootloader is entered) turns it off again. It is frozen while the core is
+halted by a debugger.
+*/
+void hal_watchdog_start(void) {
+#if defined(CONFIG_STM32_STM32F446)
+    const uint32_t prescaler = 5u; /* LSI / 128 */
+#else
+    const uint32_t prescaler = 4u; /* LSI / 64 */
+#endif
+
+    putreg32(getreg32(STM32_DBGMCU_APB1_FZ) | DBGMCU_APB1_IWDGSTOP,
+             STM32_DBGMCU_APB1_FZ);
+
+    putreg32(IWDG_KR_KEY_START, STM32_IWDG_KR);
+    putreg32(IWDG_KR_KEY_ENABLE, STM32_IWDG_KR);
+    putreg32(prescaler, STM32_IWDG_PR);
+    putreg32(312u, STM32_IWDG_RLR);
+    /* Wait for the prescaler and reload values to be taken */
+    while (getreg32(STM32_IWDG_SR) & 0x3u);
+    putreg32(IWDG_KR_KEY_RELOAD, STM32_IWDG_KR);
+}
+
+
+void hal_watchdog_kick(void) {
+    putreg32(IWDG_KR_KEY_RELOAD, STM32_IWDG_KR);
 }
 
 

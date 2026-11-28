@@ -551,78 +551,22 @@ static void hal_init_drv8305_(void) {
     bit 10-0: DATA
     */
 
-    /* Configure DRV8305 registers*/
-
     /*
-    Drive strength 1000 mA for 440 ns max, both high and low side -- can be
-    more aggressive depending on switching transients
+    Configure the DRV8305 registers (values and rationale in drv8305.h).
+    Every register is read back, so a write that did not land resets the
+    board rather than running with the power-on defaults.
     */
-    hal_write_drv8305_(DRV8305_HS_DRV_CTL_ADDR,
-                       DRV8305_TDRIVE_220ns | DRV8305_IDRIVEN_80mA |
-                       DRV8305_IDRIVEP_70mA);
-    hal_write_drv8305_(DRV8305_LS_DRV_CTL_ADDR,
-                       DRV8305_TDRIVE_220ns | DRV8305_IDRIVEN_80mA |
-                       DRV8305_IDRIVEP_70mA);
-    /*
-    3-in PWM mode; dead time is 52 ns, and VDS comparator blanking and
-    deglitch both set to 1.75 us to avoid false triggering -- we shut down on
-    overcurrent so best to be sure
-    */
-    hal_write_drv8305_(DRV8305_DRV_CTL_ADDR,
-                       DRV8305_PWM_3IN | DRV8305_DEADTIME_52ns |
-                       DRV8305_TBLANK_1p75us | DRV8305_TVDS_1p75us);
-
-    /* Clamp current sense lines to 3V3 */
-    hal_write_drv8305_(DRV8305_IC_OP_ADDR, DRV8305_SNS_CLAMP_EN);
-
-    /*
-    Blank current shunts for 500 ns around switching; set gains to 20 V/V,
-    for operation up to 41 A peak.
-    */
-    hal_write_drv8305_(DRV8305_SHUNT_CTL_ADDR,
-                       DRV8305_CS_BLANK_0ns | DRV8305_GAIN_CS3_20VpV |
-                       DRV8305_GAIN_CS2_20VpV | DRV8305_GAIN_CS1_20VpV);
-
-    /* Don't need to make any changes to the VREF/VREG settings. */
-
-    /*
-    Set VDS threshold to 511 mV, which is about 25 A through 20 milliohms.
-    In the event of a fault, the FET is likely to heat up and cross that
-    resistance threshold fairly quickly so this should be enough to catch it,
-    while being far enough from the normal operating range to avoid false
-    triggering.
-
-    The overcurrent response is immediate, latched shutdown.
-    */
-    hal_write_drv8305_(DRV8305_IC_OP_ADDR,
-                       DRV8305_VDS_THRES_511mV | DRV8305_VDS_MODE_SHDN);
-
-    /* Check the DRV8305 status is OK */
-    uint16_t status;
-
-    /* First, make sure the last-written value is correct */
-    status = hal_read_drv8305_(DRV8305_IC_OP_ADDR);
-    if (status != (DRV8305_VDS_THRES_511mV | DRV8305_VDS_MODE_SHDN)) {
+    if (drv8305_write_settings(drv8305_miniquad_1_0_settings, hal_read_drv8305_,
+                               hal_write_drv8305_)) {
         up_systemreset();
     }
 
-    /* Clear warnings and check other faults */
-    status = hal_read_drv8305_(DRV8305_WARN_ADDR);
-    while (status) {
-        /* Try to clear faults */
-        hal_write_drv8305_(DRV8305_IC_OP_ADDR, DRV8305_CLR_FLTS);
-        status = hal_read_drv8305_(DRV8305_WARN_ADDR);
-    }
-    status = hal_read_drv8305_(DRV8305_OV_VDS_FAULT_ADDR);
-    if (status) {
-        up_systemreset();
-    }
-    status = hal_read_drv8305_(DRV8305_IC_FAULT_ADDR);
-    if (status) {
-        up_systemreset();
-    }
-    status = hal_read_drv8305_(DRV8305_DRV_FAULT_ADDR);
-    if (status) {
+    /*
+    Clear latched warnings and faults, keeping the IC_OP settings; reset if
+    any remain.
+    */
+    if (drv8305_clear_faults(drv8305_miniquad_1_0_settings, hal_read_drv8305_,
+                             hal_write_drv8305_, 16u)) {
         up_systemreset();
     }
 }
@@ -654,29 +598,7 @@ static uint32_t hal_check_drv8305_(void) {
     bit 10-0: DATA
     */
 
-    uint16_t status;
-
-    status = hal_read_drv8305_(DRV8305_OV_VDS_FAULT_ADDR);
-    if (status) {
-        return 0x1000 | (status & 0xFFF);
-    }
-
-    status = hal_read_drv8305_(DRV8305_IC_FAULT_ADDR);
-    if (status) {
-        return 0x2000 | (status & 0xFFF);
-    }
-
-    status = hal_read_drv8305_(DRV8305_DRV_FAULT_ADDR);
-    if (status) {
-        return 0x3000 | (status & 0xFFF);
-    }
-
-    status = hal_read_drv8305_(DRV8305_WARN_ADDR);
-    if (status) {
-        return 0x4000 | (status & 0xFFF);
-    }
-
-    return 0;
+    return drv8305_fault_status(hal_read_drv8305_);
 }
 
 
@@ -855,10 +777,28 @@ void hal_reset(void) {
 }
 
 
+static void hal_bridge_off_from_fault_(void) {
+    /* MOE off, then EN_GATE low so the DRV8305 turns every FET off */
+    putreg32(0u, STM32_TIM1_BDTR);
+    stm32_gpiowrite(GPIO_EN_GATE, 0u);
+}
+
+
 void hal_set_pwm_state(enum hal_pwm_state_t state) {
-    if (state == pwm_state_) {
+    if (fault_ && state == HAL_PWM_STATE_RUNNING) {
+        /* A latched hardware fault keeps the bridge off until reset */
+        return;
+    } else if (state == pwm_state_) {
         /* No change -- ignore */
-    } else if (state == HAL_PWM_STATE_OFF || state == HAL_PWM_STATE_LOW) {
+    } else if (state == HAL_PWM_STATE_OFF) {
+        /*
+        Clear BDTR (MOE off) and drop EN_GATE, so the DRV8305 turns every
+        FET off and the motor coasts. (With MOE off alone, the 3-input mode
+        holds the low sides on.)
+        */
+        putreg32(0u, STM32_TIM1_BDTR);
+        stm32_gpiowrite(GPIO_EN_GATE, 0u);
+    } else if (state == HAL_PWM_STATE_LOW) {
         /* Clear BDTR to force all outputs low */
         putreg32(0u, STM32_TIM1_BDTR);
     } else if (state == HAL_PWM_STATE_RUNNING) {

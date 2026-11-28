@@ -26,6 +26,7 @@ SOFTWARE.
 #include <uavcan/data_type.hpp>
 
 #include "configuration.h"
+#include "hal.h"
 
 
 struct flash_param_values_t {
@@ -293,6 +294,8 @@ void Configuration::write_params(void) {
     new_flash_param_values.crc = crc.get();
 
     page = up_progmem_getpage((size_t)flash_param_values);
+    /* The erase stalls the main loop; give it a full watchdog period */
+    hal_watchdog_kick();
     up_progmem_erasepage(page);
     up_progmem_write((size_t)flash_param_values, &new_flash_param_values,
                      sizeof(struct flash_param_values_t));

@@ -259,6 +259,19 @@
 #define PE_MIN_I_A 0.75f
 #define PE_MAX_I_A 6.0f
 
+/*
+Protection limits (see app/include/protection.h). Placeholders until the
+board's ratings are confirmed: the bus trip sits below the DRV8305's 45 V
+operating maximum, and the regenerative braking limit starts at the bus
+voltage at boot as before. Overcurrent is the DRV8305's VDS and shunt
+protection. Temperatures are the MCU's internal sensor.
+*/
+#define BOARD_VBUS_TRIP_V 40.0f
+#define BOARD_VBUS_REGEN_MAX_V 40.0f
+#define BOARD_TEMP_DERATE_START_DEGC 90.0f
+#define BOARD_TEMP_DERATE_END_DEGC 110.0f
+#define BOARD_TEMP_DERATE_FLOOR 0.25f
+
 /************************************************************************************
  * Public Data
  ************************************************************************************/

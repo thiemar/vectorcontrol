@@ -31,6 +31,9 @@ SOFTWARE.
 #include "perf.h"
 #include "estimator.h"
 #include "controller.h"
+#include "command.h"
+#include "control.h"
+#include "protection.h"
 #include "configuration.h"
 #include "uavcan.h"
 
@@ -61,44 +64,6 @@ enum uavcan_dtid_filter_id_t {
     UAVCAN_EQUIPMENT_INDICATION_BEEPCOMMAND
 };
 
-enum controller_mode_t {
-    CONTROLLER_STOPPED,
-    CONTROLLER_IDENTIFYING,
-    CONTROLLER_VOLTAGE,
-    CONTROLLER_STOPPING,
-    CONTROLLER_IDLING,
-    CONTROLLER_ABORTING
-};
-
-struct controller_state_t {
-    uint32_t time;
-
-    float voltage_setpoint;
-    float internal_speed_setpoint;
-    float current_setpoint;
-
-    enum controller_mode_t mode;
-    bool fault;
-};
-
-struct audio_state_t {
-    uint32_t off_time;
-    float phase_rad;
-    float angular_velocity_rad_per_u;
-    float volume_v;
-};
-
-struct controller_constants_t {
-    float accel_current_a;
-    float max_current_a;
-    float max_voltage_v;
-    float max_vbus_v;
-    float braking_current_a;
-    float effective_inv_r;
-    float control_lpf_coeff;
-};
-
-
 #define ENUMERATION_VELOCITY_THRESHOLD_RAD_PER_S float(2.0 * M_PI * 2.0)
 
 
@@ -122,6 +87,17 @@ volatile static struct motor_state_t g_motor_state;
 volatile static struct audio_state_t g_audio_state;
 
 
+/*
+Current limit derating from temperature and bus voltage: written by the
+low-frequency callback, read by control_cb.
+*/
+static const struct protection_limits_t g_protection_limits =
+    PROTECTION_LIMITS_FROM_BOARD;
+volatile static struct control_derate_t g_derate = {1.0f, 1.0f};
+/* Bus voltage at which regenerative braking starts to derate */
+volatile static float g_regen_start_v;
+
+
 /* Bus and output voltage for reporting purposes */
 volatile static float g_vbus_v;
 volatile static float g_phi_v_s_per_rad;
@@ -139,13 +115,6 @@ volatile static bool g_enumeration_active;
 
 /* Written to the firmware image in post-processing */
 extern volatile struct bootloader_app_descriptor flash_app_descriptor;
-
-
-/*
-Throttle timeout -- if we don't receive a setpoint update in this long,
-we spin the motor down
-*/
-#define THROTTLE_TIMEOUT_MS 500u
 
 
 extern "C" int main(void);
@@ -181,7 +150,7 @@ void identification_cb(
     float r, l;
 
     /* Handle stop condition -- set Vd, Vq to zero. */
-    if (g_controller_state.fault) {
+    if (g_controller_state.fault || hal_get_fault()) {
         g_controller_state.fault = true;
         g_controller_state.mode = CONTROLLER_STOPPED;
     }
@@ -211,173 +180,24 @@ void control_cb(
     const float i_ab_a[2],
     float vbus_v
 ) {
-    float v_dq_v[2], phase, audio_v, voltage_setpoint, current_setpoint,
-          internal_speed_setpoint, phi, temp, current_limit, accel_limit;
     struct motor_state_t motor_state;
-    enum controller_mode_t mode;
+    struct control_derate_t derate;
 
-    voltage_setpoint = g_controller_state.voltage_setpoint;
-    internal_speed_setpoint = g_controller_state.internal_speed_setpoint;
-    current_setpoint = g_controller_state.current_setpoint;
+    derate.current_scale = g_derate.current_scale;
+    derate.braking_scale = g_derate.braking_scale;
 
-    mode = g_controller_state.mode;
+    control_step(g_estimator, g_current_controller, g_controller_constants,
+                 derate, g_controller_state, g_audio_state, out_v_ab_v,
+                 last_v_ab_v, i_ab_a, vbus_v, hal_get_fault(), motor_state);
 
-    audio_v = 0.0f;
-
-    /* Update the state estimate with the latest measurements */
-    g_estimator.update_state_estimate(i_ab_a, last_v_ab_v,
-                                      internal_speed_setpoint);
-    g_estimator.get_state_estimate(motor_state);
-
-    /* Get the latest phi estimate */
-    phi = g_estimator.get_phi_estimate();
-
-    if (g_controller_state.fault || hal_get_fault()) {
-        g_estimator.reset_state();
-        g_controller_state.fault = true;
-        g_controller_state.mode = CONTROLLER_STOPPED;
-    } else if (g_audio_state.off_time) {
-        /* Calculate audio component */
-        audio_v = g_audio_state.volume_v;
-        phase = g_audio_state.phase_rad;
-        phase += g_audio_state.angular_velocity_rad_per_u;
-
-        if (phase > float(M_PI)) {
-            phase -= float(2.0 * M_PI);
-        }
-        if (phase < 0.0f) {
-            audio_v = -audio_v;
-        }
-
-        g_audio_state.phase_rad = phase;
-        g_audio_state.off_time--;
+    /* A latched fault switches the bridge off (the HAL keeps it off) */
+    if (g_controller_state.fault) {
+        hal_set_pwm_state(HAL_PWM_STATE_OFF);
     }
-
-    /*
-    Outer control loop -- speed or aerodynamic torque, plus spin-up and
-    spin-down routines.
-    */
-    if (mode == CONTROLLER_STOPPING || mode == CONTROLLER_ABORTING) {
-        /*
-        When stopping, the speed controller setpoint tracks the current
-        angular velocity.
-        */
-        internal_speed_setpoint = motor_state.angular_velocity_rad_per_s;
-        current_setpoint = std::min(
-            -(1.0f / 8.0f) * g_controller_constants.accel_current_a, -0.5f);
-        if (internal_speed_setpoint < 0.0f) {
-            current_setpoint = -current_setpoint;
-        }
-
-        /* Stop when back EMF drops below 0.25 V */
-        if (motor_state.v_dq_v[0] * motor_state.v_dq_v[0] +
-                motor_state.v_dq_v[1] * motor_state.v_dq_v[1] < 0.25f * 0.25f) {
-            g_controller_state.mode = mode = CONTROLLER_STOPPED;
-        }
-    } else if (mode == CONTROLLER_IDLING) {
-        /* Rotate at the idle speed */
-        internal_speed_setpoint = 2.0f * M_PI;
-        current_setpoint = g_controller_constants.accel_current_a;
-        if (voltage_setpoint < 0.0f) {
-            current_setpoint = -current_setpoint;
-        }
-    } else if (mode == CONTROLLER_VOLTAGE) {
-        internal_speed_setpoint =
-            std::max(float(2.0 * M_PI), motor_state.angular_velocity_rad_per_s);
-
-        temp = g_controller_constants.effective_inv_r *
-               (voltage_setpoint - motor_state.v_dq_v[1]);
-
-        /*
-        If estimated back EMF is < 1.0 V (start-up or shutdown), limit
-        total current to the acceleration limit
-        */
-        accel_limit = g_controller_constants.accel_current_a;
-        if (std::abs(internal_speed_setpoint * phi) > 1.0) {
-            accel_limit += current_setpoint;
-        }
-
-        if (temp > accel_limit) {
-            temp = accel_limit;
-        }
-        if (temp < -accel_limit) {
-            temp = -accel_limit;
-        }
-
-        current_setpoint += (temp - current_setpoint) *
-                            g_controller_constants.control_lpf_coeff;
-
-        current_limit = g_controller_constants.max_current_a;
-        if (current_setpoint * voltage_setpoint < 0.0f) {
-            /*
-            If current setpoint and voltage setpoint have opposite signs,
-            the motor is braking. We have a separate torque limit for that,
-            so users with screw-on props can avoid unscrewing them in flight.
-            */
-            current_limit = g_controller_constants.braking_current_a;
-
-            /*
-            While braking, we don't want to exceed the bus voltage limit,
-            which is possible with some sources as regenerative braking can
-            cause significant current flow back to the source.
-
-            If we see the bus voltage exceeding the limit, we reduce the
-            braking current accordingly; the allowable braking current drops
-            to zero at 10% above the maximum voltage.
-            */
-            if (vbus_v > g_controller_constants.max_vbus_v) {
-                temp = (vbus_v - g_controller_constants.max_vbus_v) /
-                       g_controller_constants.max_vbus_v;
-                current_limit *=
-                    std::max(0.0f, std::min(1.0f, 1.0f - 10.0f * temp));
-            }
-        }
-
-        if (current_setpoint > current_limit) {
-            current_setpoint = current_limit;
-        }
-        if (current_setpoint < -current_limit) {
-            current_setpoint = -current_limit;
-        }
-    } else /* Normally: if (mode == CONTROLLER_STOPPED), but catch-all */ {
-        internal_speed_setpoint = 0.0f;
-        current_setpoint = 0.0f;
-        g_current_controller.reset_state();
-    }
-
-    /*
-    Inner control loop -- adjust motor voltage to maintain the current
-    setpoint
-    */
-
-    /* Update the stator current controller setpoint. */
-    g_current_controller.set_setpoint(current_setpoint);
-
-    /* Run the current controller and obtain new Vd and Vq outputs. */
-    g_current_controller.update(v_dq_v,
-                                motor_state.i_dq_a,
-                                motor_state.angular_velocity_rad_per_s,
-                                vbus_v,
-                                audio_v);
-
-    /* Suppress current controller output when stopped */
-    if (mode == CONTROLLER_STOPPED) {
-        v_dq_v[0] = 0.0f;
-        v_dq_v[1] = audio_v;
-    }
-
-    /*
-    Transform Vd and Vq into the alpha-beta frame, and set the PWM output
-    accordingly.
-    */
-    g_estimator.get_est_v_alpha_beta_from_v_dq(out_v_ab_v, v_dq_v);
 
     /*
     Could look at low-passing these, based on the FOC status output rate
     */
-    g_controller_state.internal_speed_setpoint = internal_speed_setpoint;
-    g_controller_state.current_setpoint = current_setpoint;
-
     g_motor_state.angular_velocity_rad_per_s =
         motor_state.angular_velocity_rad_per_s;
     g_motor_state.angle_rad = motor_state.angle_rad;
@@ -386,7 +206,7 @@ void control_cb(
     g_motor_state.v_dq_v[0] = motor_state.v_dq_v[0];
     g_motor_state.v_dq_v[1] = motor_state.v_dq_v[1];
     g_vbus_v = vbus_v;
-    g_phi_v_s_per_rad = phi;
+    g_phi_v_s_per_rad = g_estimator.get_phi_estimate();
 }
 
 
@@ -401,6 +221,12 @@ void systick_cb(void) {
     } else {
         g_enumeration_velocity_rad_per_s = 0.0f;
     }
+
+    /* Derate the current limits for temperature and regeneration */
+    g_derate.current_scale = protection_temperature_scale(
+        hal_get_temperature_degc(), g_protection_limits);
+    g_derate.braking_scale = protection_braking_scale(g_vbus_v,
+                                                      g_regen_start_v);
 }
 
 
@@ -454,9 +280,10 @@ static void __attribute__((noreturn)) node_run(
     uint8_t filter_id, foc_status_transfer_id, node_status_transfer_id,
             esc_status_transfer_id, enumeration_indication_transfer_id,
             esc_index, message[8], broadcast_filter_id, service_filter_id;
-    enum controller_mode_t mode;
-    float setpoint, value, power_w, to_rpm;
-    bool got_setpoint, param_valid, wants_bootloader_restart;
+    float value, power_w, to_rpm;
+    bool param_valid, wants_bootloader_restart;
+    struct throttle_command_t throttle;
+    struct command_decision_t decision;
     struct param_t param;
     struct motor_state_t motor_state;
     uint16_t foc_status_dtid;
@@ -486,9 +313,12 @@ static void __attribute__((noreturn)) node_run(
     to_rpm = float(60.0 / M_PI) / float(motor_params.num_poles);
 
     while (true) {
+        /* The main loop runs continuously; a stall resets the chip */
+        hal_watchdog_kick();
+
         current_time = g_controller_state.time;
-        got_setpoint = false;
-        setpoint = 0.0f;
+        throttle.received = false;
+        throttle.raw = 0;
 
         /* Allow UAVCAN parameters to be changed without restarting */
         esc_index = (uint8_t)
@@ -532,23 +362,10 @@ static void __attribute__((noreturn)) node_run(
         if (broadcast_manager.is_rx_done()) {
             if (broadcast_filter_id == UAVCAN_EQUIPMENT_ESC_RAWCOMMAND &&
                     broadcast_manager.decode(raw_cmd) &&
-                    esc_index < raw_cmd.cmd.size() &&
-                    raw_cmd.cmd[esc_index] != 0) {
-                got_setpoint = true;
-                mode = CONTROLLER_VOLTAGE;
-                /* Scale 0-8191 to represent 0 to maximum voltage. */
-                value = g_vbus_v;
-                setpoint = std::min(motor_params.max_voltage_v, value) *
-                           float(raw_cmd.cmd[esc_index]) *
-                           float(1.0 / 8192.0);
-                if (raw_cmd.cmd[esc_index] > 0 &&
-                        setpoint < motor_params.accel_voltage_v) {
-                    setpoint = motor_params.accel_voltage_v;
-                }
-                if (raw_cmd.cmd[esc_index] < 0 &&
-                        setpoint > -motor_params.accel_voltage_v) {
-                    setpoint = -motor_params.accel_voltage_v;
-                }
+                    esc_index < raw_cmd.cmd.size()) {
+                /* Zero is a command too: it means stop (see command.cpp) */
+                throttle.received = true;
+                throttle.raw = int16_t(raw_cmd.cmd[esc_index]);
             } else if (broadcast_filter_id ==
                             UAVCAN_EQUIPMENT_INDICATION_BEEPCOMMAND &&
                        broadcast_manager.decode(beep_cmd)) {
@@ -834,6 +651,9 @@ static void __attribute__((noreturn)) node_run(
                 msg.sub_mode = 0u;
 
                 if (g_controller_state.fault) {
+                    if (!fault_detail) {
+                        fault_detail = g_controller_state.fault_detail;
+                    }
                     msg.vendor_specific_status_code = (uint16_t)fault_detail;
                 } else {
                     msg.vendor_specific_status_code =
@@ -879,33 +699,20 @@ static void __attribute__((noreturn)) node_run(
 
         /*
         Update the controller mode and setpoint, unless the motor is currently
-        stopping or enumeration is active.
+        stopping or enumeration is active. A zero command or a timeout spins
+        the motor down.
         */
-        if (!g_controller_state.fault && got_setpoint &&
-                g_controller_state.mode != CONTROLLER_ABORTING &&
-                !g_enumeration_active) {
-            if (mode == CONTROLLER_VOLTAGE) {
-                g_controller_state.voltage_setpoint = setpoint;
-                g_controller_state.mode = CONTROLLER_VOLTAGE;
-                last_setpoint_update = current_time;
-            } else if (g_controller_state.mode == CONTROLLER_IDLING) {
-                /*
-                Setpoint was non-zero, but was not high enough to start
-                spinning and we're not already running -- so start idling, or
-                keep on idling.
-                */
-                g_controller_state.mode = CONTROLLER_IDLING;
-                g_controller_state.voltage_setpoint = 0.0f;
-                last_setpoint_update = current_time;
-            }
-        } else if (g_controller_state.mode != CONTROLLER_STOPPED &&
-                   g_controller_state.mode != CONTROLLER_STOPPING &&
-                   g_controller_state.mode != CONTROLLER_ABORTING &&
-                   current_time - last_setpoint_update > THROTTLE_TIMEOUT_MS) {
-            /*
-            Stop gracefully if the present command mode doesn't provide an
-            updated setpoint in the required period.
-            */
+        decision = command_decide(
+            g_controller_state.mode, g_controller_state.fault,
+            g_enumeration_active, throttle, g_vbus_v, motor_params,
+            current_time, last_setpoint_update);
+        if (decision.refresh) {
+            last_setpoint_update = current_time;
+        }
+        if (decision.action == COMMAND_RUN) {
+            g_controller_state.voltage_setpoint = decision.voltage_setpoint_v;
+            g_controller_state.mode = CONTROLLER_VOLTAGE;
+        } else if (decision.action == COMMAND_STOP) {
             g_controller_state.mode = CONTROLLER_STOPPING;
             g_controller_state.voltage_setpoint = 0.0f;
         }
@@ -949,6 +756,9 @@ int main(void) {
     hal_reset();
     hal_set_low_frequency_callback(systick_cb);
 
+    /* From here on a stalled main loop or a fault resets the chip */
+    hal_watchdog_start();
+
     /* Read parameters from flash */
     Configuration configuration;
     configuration.read_motor_params(motor_params);
@@ -966,7 +776,9 @@ int main(void) {
     g_parameter_estimator.start_estimation(hal_control_t_s);
 
     hal_set_high_frequency_callback(identification_cb);
-    while (g_controller_state.mode == CONTROLLER_IDENTIFYING);
+    while (g_controller_state.mode == CONTROLLER_IDENTIFYING) {
+        hal_watchdog_kick();
+    }
     hal_set_high_frequency_callback(NULL);
 
     /* Copy measured Rs and Ls */
@@ -1013,8 +825,9 @@ int main(void) {
         motor_params.max_current_a * control_params.braking_frac;
     *((volatile float*)&g_controller_constants.effective_inv_r) =
         control_params.gain / motor_params.rs_r;
-    *((volatile float*)&g_controller_constants.max_vbus_v) =
-        g_vbus_v;
+    *((volatile float*)&g_controller_constants.vbus_trip_v) =
+        g_protection_limits.vbus_trip_v;
+    g_regen_start_v = protection_regen_start_v(g_vbus_v, g_protection_limits);
 
     temp = 1.0f / (float(2.0 * M_PI) * control_params.bandwidth_hz);
     *((volatile float*)&g_controller_constants.control_lpf_coeff) =

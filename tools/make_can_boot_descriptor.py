@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 #encoding=utf-8
 
 # Copyright (C) 2014-2015 Thiemar Pty Ltd
@@ -26,17 +27,18 @@ import subprocess
 import struct
 import optparse
 import binascii
-import cStringIO
+import io
 
 
 class GitWrapper:
     @classmethod
     def command(cls, txt):
         cmd = "git " + txt
-        pr = subprocess.Popen( cmd , shell = True, stdout = subprocess.PIPE, stderr = subprocess.PIPE )
+        pr = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True)
         (out, error) = pr.communicate()
-        if len(error):
-            raise Exception(cmd +" failed with [" + error.strip() + "]")
+        if pr.returncode != 0 or len(error):
+            raise Exception(cmd + " failed with [" + error.strip() + "]")
         return out
 
 
@@ -107,14 +109,14 @@ class FirmwareImage(object):
             self._do_close = False
             self._padding = 4
         else:
-            self._file = open(path_or_file, mode + "b")
+            self._file = open(path_or_file, mode if "b" in mode else mode + "b")
             self._do_close = True
             self._padding = 4
 
         if "r" in mode:
-            self._contents = cStringIO.StringIO(self._file.read())
+            self._contents = io.BytesIO(self._file.read())
         else:
-            self._contents = cStringIO.StringIO()
+            self._contents = io.BytesIO()
         self._do_write = False
 
         self._length = None
@@ -126,6 +128,8 @@ class FirmwareImage(object):
         return self
 
     def __getattr__(self, attr):
+        if attr.startswith("_"):
+            raise AttributeError(attr)
         if attr == "write":
             self._do_write = True
         return getattr(self._contents, attr)
@@ -176,9 +180,9 @@ class FirmwareImage(object):
         length = self.length  # force _pad_bytes to be calculated
         crc_offset = self.app_descriptor_offset + len(AppDescriptor.SIGNATURE)
         content = bytearray(self._contents.getvalue())
-        content[crc_offset:crc_offset + 8] = bytearray("\x00" * 8)
+        content[crc_offset:crc_offset + 8] = bytearray(8)
         if self.padding:
-            content += bytearray("\xff" * self.padding)
+            content += bytearray(b"\xff" * self.padding)
         val = MASK
         for byte in content:
             val ^= (byte << 56) & MASK
@@ -290,17 +294,20 @@ if __name__ == "__main__":
         try:
             options.vcs_commit = int(GitWrapper.command("rev-list HEAD --max-count=1 --abbrev=8 --abbrev-commit"),16)
         except Exception  as e:
-            print "Git Command failed "+ str(e) +"- Exiting!"
-            quit()
+            sys.stderr.write("Git command failed: " + str(e) + "\n")
+            sys.exit(1)
+    elif options.vcs_commit:
+        # The commit is the abbreviated hash in hex, as git prints it.
+        options.vcs_commit = int(options.vcs_commit, 16)
 
     if args:
         in_file = args[0]
         out_file = args[1]
     else:
-        in_file = sys.stdin
-        out_file = sys.stdout
+        in_file = sys.stdin.buffer
+        out_file = sys.stdout.buffer
 
-    bootloader_image = ""
+    bootloader_image = b""
     if options.bootloader_image:
         with open(options.bootloader_image, "rb") as bootloader:
             bootloader_image = bootloader.read()
@@ -313,7 +320,7 @@ if __name__ == "__main__":
             image = in_image.read()
             out_image.write(bootloader_image)
             if len(bootloader_image) < bootloader_size:
-                out_image.write("\xFF" *
+                out_image.write(b"\xFF" *
                                 (bootloader_size - len(bootloader_image)))
             out_image.write(image[application_skip:])
             if options.vcs_commit:
@@ -367,9 +374,11 @@ reserved            uint8[6]          {2.reserved!r}
 padding added {}
 """.format(out_image.padding))
 
-    out_file_name = out_file.replace(
-        "00000000", "{0:016X}".format(out_image.app_descriptor.image_crc)[0:8]
-    )
-    os.rename(out_file, out_file_name)
-    sys.stderr.write("renamed to {0}\n".format(out_file_name))
+    if args:
+        out_file_name = out_file.replace(
+            "00000000", "{0:016X}".format(out_image.app_descriptor.image_crc)[0:8]
+        )
+        if out_file_name != out_file:
+            os.rename(out_file, out_file_name)
+            sys.stderr.write("renamed to {0}\n".format(out_file_name))
 

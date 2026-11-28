@@ -1,0 +1,56 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "host",
+      "displayName": "Host unit tests (ASan + UBSan)",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/host",
+      "cacheVariables": {
+        "VECTORCONTROL_BOARD": "host",
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "firmware",
+      "hidden": true,
+      "generator": "Unix Makefiles",
+      "toolchainFile": "${sourceDir}/cmake/arm-none-eabi.cmake",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "VECTORCONTROL_BOARD": "${presetName}",
+        "CMAKE_BUILD_TYPE": "MinSizeRel"
+      }
+    },
+    {
+      "name": "s2740vc_1_0",
+      "displayName": "Thiemar S2740VC 1.0 (STM32F302K8)",
+      "inherits": "firmware"
+    },
+    {
+      "name": "jcesc_1_0",
+      "displayName": "ProfiCNC JC-ESC 1.0 (STM32F302, DRV8305)",
+      "inherits": "firmware"
+    },
+    {
+      "name": "miniquad_1_0",
+      "displayName": "Thiemar miniquad ESC 1.0 (STM32F302, DRV8305)",
+      "inherits": "firmware"
+    },
+    {
+      "name": "px4esc_1_6",
+      "displayName": "PX4ESC 1.6 (STM32F446)",
+      "inherits": "firmware"
+    }
+  ],
+  "buildPresets": [
+    {"name": "host", "configurePreset": "host"},
+    {"name": "s2740vc_1_0", "configurePreset": "s2740vc_1_0"},
+    {"name": "jcesc_1_0", "configurePreset": "jcesc_1_0"},
+    {"name": "miniquad_1_0", "configurePreset": "miniquad_1_0"},
+    {"name": "px4esc_1_6", "configurePreset": "px4esc_1_6"}
+  ],
+  "testPresets": [
+    {"name": "host", "configurePreset": "host", "output": {"outputOnFailure": true}}
+  ]
+}

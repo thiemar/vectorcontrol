@@ -22,6 +22,8 @@ SOFTWARE.
 
 #pragma once
 
+#include <cstdint>
+
 #define DRV8305_WARN_ADDR 0x1u
 #define DRV8305_OV_VDS_FAULT_ADDR 0x2u
 #define DRV8305_IC_FAULT_ADDR 0x3u
@@ -167,3 +169,92 @@ SOFTWARE.
 #define DRV8305_VDS_MODE_SHDN    ( 0u <<  0u)
 #define DRV8305_VDS_MODE_REPORT  ( 1u <<  0u)
 #define DRV8305_VDS_MODE_IGNORE  ( 2u <<  0u)
+
+
+/*
+Register values for one board. Each field is the 11-bit data written to
+(and expected back from) the register named.
+*/
+struct drv8305_settings_t {
+    uint16_t hs_drv_ctl;  /* DRV8305_HS_DRV_CTL_ADDR (0x5) */
+    uint16_t ls_drv_ctl;  /* DRV8305_LS_DRV_CTL_ADDR (0x6) */
+    uint16_t drv_ctl;     /* DRV8305_DRV_CTL_ADDR (0x7) */
+    uint16_t ic_op;       /* DRV8305_IC_OP_ADDR (0x9) */
+    uint16_t shunt_ctl;   /* DRV8305_SHUNT_CTL_ADDR (0xA) */
+    uint16_t vds_ctl;     /* DRV8305_VDS_CTL_ADDR (0xC) */
+};
+
+
+/* One SPI frame each: read returns the 11 data bits of the register */
+typedef uint16_t (*drv8305_read_t)(uint8_t reg_addr);
+typedef void (*drv8305_write_t)(uint8_t reg_addr, uint16_t reg_val);
+
+
+/*
+Write every control register, then read each one back. Returns 0 if all of
+them read back as written, otherwise the address of the first one that did
+not.
+*/
+uint8_t drv8305_write_settings(
+    const struct drv8305_settings_t& settings,
+    drv8305_read_t read,
+    drv8305_write_t write
+);
+
+
+/*
+Latched warning and fault status, encoded as before for NodeStatus: 0x1000 |
+OV/VDS faults, 0x2000 | IC faults, 0x3000 | gate drive faults, 0x4000 |
+warnings, or 0 if all clear.
+*/
+uint32_t drv8305_fault_status(drv8305_read_t read);
+
+
+/*
+Clear latched warnings and faults with CLR_FLTS, keeping the IC_OP settings
+(writing CLR_FLTS on its own would clear them), up to max_attempts times.
+Returns the remaining status (see drv8305_fault_status), 0 if clear.
+*/
+uint32_t drv8305_clear_faults(
+    const struct drv8305_settings_t& settings,
+    drv8305_read_t read,
+    drv8305_write_t write,
+    uint32_t max_attempts
+);
+
+
+/*
+Thiemar miniquad 1.0: drive strength 70/80 mA for 220 ns; 3-input PWM, 52 ns
+dead time, 1.75 us VDS blanking and deglitch; current sense lines clamped to
+3V3; 20 V/V shunt gain; VDS overcurrent at 511 mV (about 25 A through
+20 milliohms) with latched shutdown.
+*/
+inline constexpr struct drv8305_settings_t drv8305_miniquad_1_0_settings = {
+    DRV8305_TDRIVE_220ns | DRV8305_IDRIVEN_80mA | DRV8305_IDRIVEP_70mA,
+    DRV8305_TDRIVE_220ns | DRV8305_IDRIVEN_80mA | DRV8305_IDRIVEP_70mA,
+    DRV8305_PWM_3IN | DRV8305_DEADTIME_52ns | DRV8305_TBLANK_1p75us |
+        DRV8305_TVDS_1p75us,
+    DRV8305_SNS_CLAMP_EN,
+    DRV8305_CS_BLANK_0ns | DRV8305_GAIN_CS3_20VpV | DRV8305_GAIN_CS2_20VpV |
+        DRV8305_GAIN_CS1_20VpV,
+    DRV8305_VDS_THRES_511mV | DRV8305_VDS_MODE_SHDN
+};
+
+
+/*
+ProfiCNC JC-ESC 1.0: drive strength 1000/1250 mA for 880 ns; 3-input PWM,
+88 ns dead time, 1.75 us VDS blanking and deglitch; current sense lines
+clamped to 3V3; 500 ns shunt blanking, 20 V/V gain; VDS overcurrent at
+1175 mV with latched shutdown (the value the code has always written; the
+original comment described 511 mV, about 50 A through 10 milliohms).
+*/
+inline constexpr struct drv8305_settings_t drv8305_jcesc_1_0_settings = {
+    DRV8305_TDRIVE_880ns | DRV8305_IDRIVEN_1250mA | DRV8305_IDRIVEP_1000mA,
+    DRV8305_TDRIVE_880ns | DRV8305_IDRIVEN_1250mA | DRV8305_IDRIVEP_1000mA,
+    DRV8305_PWM_3IN | DRV8305_DEADTIME_88ns | DRV8305_TBLANK_1p75us |
+        DRV8305_TVDS_1p75us,
+    DRV8305_SNS_CLAMP_EN,
+    DRV8305_CS_BLANK_500ns | DRV8305_GAIN_CS3_20VpV | DRV8305_GAIN_CS2_20VpV |
+        DRV8305_GAIN_CS1_20VpV,
+    DRV8305_VDS_THRES_1175mV | DRV8305_VDS_MODE_SHDN
+};

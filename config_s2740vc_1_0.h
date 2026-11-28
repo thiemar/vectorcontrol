@@ -256,6 +256,19 @@
 #define PE_MIN_I_A 0.5f
 #define PE_MAX_I_A 6.0f
 
+/*
+Protection limits (see app/include/protection.h), from the S2740VC ratings in
+doc/S2740VC.html: 6-27 V recommended supply, 36 V absolute maximum; 60 A
+recommended peak phase current, 82.5 A ADC full scale. Temperatures are the
+MCU's internal sensor.
+*/
+#define BOARD_PHASE_CURRENT_TRIP_A 70.0f
+#define BOARD_VBUS_TRIP_V 32.0f
+#define BOARD_VBUS_REGEN_MAX_V 27.0f
+#define BOARD_TEMP_DERATE_START_DEGC 90.0f
+#define BOARD_TEMP_DERATE_END_DEGC 110.0f
+#define BOARD_TEMP_DERATE_FLOOR 0.25f
+
 /************************************************************************************
  * Public Data
  ************************************************************************************/
