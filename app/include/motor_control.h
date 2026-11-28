@@ -133,6 +133,9 @@ struct control_command_t {
     float current_scale;     /* derating: motor and braking current limits */
     float braking_scale;     /* derating: braking current limit only */
     uint32_t external_fault; /* gate driver fault from the supervisor, 0 if none */
+    bool park;               /* disarmed: bridge off even where the board cannot
+                                coast (TRACK at rest goes to OFF), for a flash
+                                write */
 };
 
 
@@ -140,13 +143,17 @@ struct control_command_t {
 struct control_telemetry_t {
     uint32_t steps;               /* control steps since start */
     enum control_state_t state;
+    bool armed;                   /* running, or on the way (probe, identify) */
     bool bridge_on;
     bool locked;                  /* the observer is tracking (not forced) */
     bool stationary;              /* the rotor is at rest, as far as is known */
-    int8_t direction;             /* commanded rotation (core frame), 0 if none */
+    int8_t direction;             /* commanded rotation (motor frame), 0 if none */
+    bool reverse;                 /* the direction parameter in use: the
+                                     throttle's frame is the motor's mirrored */
     uint32_t fault;               /* latched fault code, 0 if none */
-    float omega_rad_per_s;        /* electrical, user frame (sign follows ctl_dir) */
-    float angle_rad;
+    float omega_rad_per_s;        /* electrical, in the motor's frame (the
+                                     stationary frame of the phases) */
+    float angle_rad;              /* electrical, in the motor's frame */
     float i_dq_a[2];
     float v_dq_v[2];
     float i_ref_a;
@@ -275,6 +282,7 @@ private:
     struct control_config_t config_;
     struct control_params_t params_;
     uint32_t params_revision_;
+    uint32_t params_sequence_;   /* of params_in_ when last taken */
 
     Seqlock<struct params_message_t> params_in_;
     Seqlock<struct control_command_t> command_;

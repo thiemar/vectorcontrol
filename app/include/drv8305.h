@@ -202,22 +202,39 @@ uint8_t drv8305_write_settings(
 );
 
 
-/*
-Latched warning and fault status, encoded as before for NodeStatus: 0x1000 |
-OV/VDS faults, 0x2000 | IC faults, 0x3000 | gate drive faults, 0x4000 |
-warnings, or 0 if all clear.
-*/
-uint32_t drv8305_fault_status(drv8305_read_t read);
+/* Warning register (0x1) bits */
+#define DRV8305_WARN_FAULT       ( 1u << 10u)  /* a fault is latched (0x2-0x4) */
+#define DRV8305_WARN_MASK        0x1FFu        /* temperature, PVDD, VDS, charge pump */
 
 
 /*
-Clear latched warnings and faults with CLR_FLTS, keeping the IC_OP settings
-(writing CLR_FLTS on its own would clear them), up to max_attempts times.
-Returns the remaining status (see drv8305_fault_status), 0 if clear.
+Status codes for NodeStatus (review issue 18: warnings used to be reported
+and latched like faults, so an over-temperature flag or a PVDD dip stopped
+the motor). Faults: 0x1000 | OV/VDS faults (0x2), 0x2000 | IC faults (0x3),
+0x3000 | gate drive faults (0x4), or DRV8305_STATUS_FAULT_ONLY for the FAULT
+bit with none of those set. Warnings: 0x4000 | the warning bits of 0x1.
 */
-uint32_t drv8305_clear_faults(
+#define DRV8305_STATUS_FAULT_ONLY (0x4000u | DRV8305_WARN_FAULT)
+
+struct drv8305_status_t {
+    uint32_t fault;       /* the gate driver has shut the bridge down; 0 if not */
+    uint32_t warning;     /* reported only; 0 if none */
+};
+
+
+/* Read the status registers (four SPI frames) */
+struct drv8305_status_t drv8305_read_status(drv8305_read_t read);
+
+
+/*
+Clear latched warnings and faults with one CLR_FLTS write, keeping the IC_OP
+settings (writing CLR_FLTS on its own would clear them), and read the status
+again. A fault still present stays latched; the caller tries again later
+rather than spinning here (the old code looped forever on a warning that
+would not clear).
+*/
+struct drv8305_status_t drv8305_clear_faults(
     const struct drv8305_settings_t& settings,
     drv8305_read_t read,
-    drv8305_write_t write,
-    uint32_t max_attempts
+    drv8305_write_t write
 );

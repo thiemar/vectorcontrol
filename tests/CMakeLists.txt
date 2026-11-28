@@ -1,7 +1,6 @@
 set(VC_HOST_CONFIG "${VC_BOARD_DIR}/board.h")
 
-# The portable control, estimation, protection, driver, parameter and node code, built for the
-# host exactly as listed for the firmware.
+# The portable code, built for the host exactly as listed for the firmware.
 list(TRANSFORM VC_CORE_SOURCES PREPEND "${VC_ROOT}/" OUTPUT_VARIABLE VC_CORE_HOST_SOURCES)
 # The generated DroneCAN code, as the firmware builds it (no board header, its own warnings).
 add_library(vc_dronecan_host STATIC "${VC_ROOT}/app/dronecan/dronecan.c")
@@ -26,11 +25,12 @@ function(vc_test name)
 endfunction()
 
 vc_test(test_svm test_svm.cpp)
-vc_test(test_estimator test_estimator.cpp)
 vc_test(test_command test_command.cpp)
 vc_test(test_protection test_protection.cpp)
-vc_test(test_control test_control.cpp)
-vc_test(test_stopped_windmill test_stopped_windmill.cpp)
+vc_test(test_motor_control test_motor_control.cpp)
+vc_test(test_identifier test_identifier.cpp)
+vc_test(test_supervisor test_supervisor.cpp)
+vc_test(test_seqlock test_seqlock.cpp)
 vc_test(test_drv8305 test_drv8305.cpp)
 
 vc_test(test_configuration test_configuration.cpp)

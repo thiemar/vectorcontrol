@@ -160,7 +160,16 @@ const static struct param_t param_config_[NUM_PARAMS] = {
     deceleration during normal operating modes.
     */
     {PARAM_CONTROL_BRAKING, PARAM_TYPE_FLOAT, "ctl_braking",
-        1.0f, 0.1f, 1.0f}
+        1.0f, 0.1f, 1.0f},
+
+    /*
+    1 to measure mot_rs and mot_ls the next time the motor is armed (with the
+    rotor at rest; a turning rotor is refused with a fault). A successful
+    measurement writes both, sets this to 0 and saves the parameters. Last,
+    so parameters saved by earlier firmware still load (with this at 1).
+    */
+    {PARAM_MOTOR_IDENTIFY, PARAM_TYPE_INT, "mot_ident",
+        1.0f, 0.0f, 1.0f}
 };
 
 
@@ -169,9 +178,14 @@ Configuration::Configuration(void) {
     struct flash_param_values_t stored;
     memcpy(&stored, configuration_storage(), sizeof(stored));
 
+    static_assert(NUM_PARAMS <= sizeof(stored.values) / sizeof(float),
+                  "The stored block holds 64 values");
+
+    revision_ = 1u;
     if (flash_param_crc_(stored) == stored.crc &&
             stored.version == FLASH_PARAM_VERSION) {
         for (i = 0; i < NUM_PARAMS; i++) {
+            /* Values past the end of an older block are erased flash (NaN) */
             if (param_config_[i].min_value <= stored.values[i] &&
                 stored.values[i] <= param_config_[i].max_value) {
                 params_[i] = stored.values[i];
@@ -185,23 +199,21 @@ Configuration::Configuration(void) {
 }
 
 
-void Configuration::read_motor_params(struct motor_params_t& params) {
-    params.num_poles = uint32_t(params_[PARAM_MOTOR_NUM_POLES]);
-
-    params.rs_r = params.ls_h = params.phi_v_s_per_rad = 1e-3f;
-
-    params.accel_voltage_v = params_[PARAM_MOTOR_V_ACCEL];
-    params.max_current_a = params_[PARAM_MOTOR_I_MAX];
-    params.max_voltage_v = params_[PARAM_MOTOR_V_MAX];
-}
-
-
 void Configuration::read_control_params(
     struct control_params_t& params
-) {
+) const {
+    params.rs_r = params_[PARAM_MOTOR_RS];
+    params.ls_h = params_[PARAM_MOTOR_LS];
+    params.kv_rpm_per_v = params_[PARAM_MOTOR_KV];
+    params.num_poles = uint32_t(params_[PARAM_MOTOR_NUM_POLES]);
+    params.max_current_a = params_[PARAM_MOTOR_I_MAX];
+    params.max_voltage_v = params_[PARAM_MOTOR_V_MAX];
+    params.accel_voltage_v = params_[PARAM_MOTOR_V_ACCEL];
     params.bandwidth_hz = params_[PARAM_CONTROL_BANDWIDTH];
     params.gain = params_[PARAM_CONTROL_GAIN];
     params.braking_frac = params_[PARAM_CONTROL_BRAKING];
+    params.reverse = params_[PARAM_CONTROL_DIRECTION] != 0.0f;
+    params.identify = params_[PARAM_MOTOR_IDENTIFY] != 0.0f;
 }
 
 
@@ -263,7 +275,14 @@ bool Configuration::set_param_value_by_index(uint8_t index, float value) {
 
     if (param_config_[index].min_value <= value &&
             value <= param_config_[index].max_value) {
-        params_[index] = value;
+        if (param_config_[index].public_type == PARAM_TYPE_INT) {
+            /* Whole numbers only (the stored value is a float) */
+            value = float(int32_t(value + (value < 0.0f ? -0.5f : 0.5f)));
+        }
+        if (params_[index] != value) {
+            params_[index] = value;
+            revision_++;
+        }
         return true;
     } else {
         return false;
@@ -276,6 +295,7 @@ void Configuration::reset_params(void) {
     for (i = 0; i < NUM_PARAMS; i++) {
         params_[i] = param_config_[i].default_value;
     }
+    revision_++;
 }
 
 

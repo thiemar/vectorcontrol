@@ -65,16 +65,12 @@ static void node_set_string_(uint8_t* data, uint8_t& length, size_t capacity,
 
 
 bool EscNode::init(Configuration& configuration,
-                   const struct motor_params_t& motor_params,
                    const struct node_identity_t& identity, uint8_t node_id,
                    uint32_t random_seed, uint64_t now_us) {
     configuration_ = &configuration;
-    /* Electrical rad/s to mechanical RPM */
-    to_rpm_ = float(60.0 / M_PI) / float(motor_params.num_poles);
-    max_power_w_ = motor_params.max_current_a * motor_params.max_voltage_v;
 
     std::memset(&esc_, 0, sizeof(esc_));
-    esc_.mode = CONTROLLER_STOPPED;
+    esc_.state = CONTROL_OFF;
     now_us_ = last_tick_us_ = now_us;
     status_time_us_ = extended_status_time_us_ = now_us;
     throttle_pending_ = beep_pending_ = false;
@@ -83,6 +79,8 @@ bool EscNode::init(Configuration& configuration,
     enumeration_active_ = false;
     enumeration_deadline_us_ = 0u;
     restart_ = NODE_RESTART_NONE;
+    param_write_ = SUPERVISOR_FLASH_NONE;
+    std::memset(&param_write_transfer_, 0, sizeof(param_write_transfer_));
     update_server_ = 0u;
     update_path_[0] = '\0';
 
@@ -242,17 +240,25 @@ uint8_t EscNode::esc_index_(void) {
 }
 
 
-void EscNode::update(const struct node_esc_state_t& esc, uint64_t now_us) {
+void EscNode::update(const struct esc_state_t& esc, uint64_t now_us) {
     esc_ = esc;
     now_us_ = now_us;
 
+    /*
+    Health: a latched fault is CRITICAL (the motor will not run until it is
+    cleared and the ESC disarmed); a gate driver warning or temperature
+    derating is WARNING. The vendor code is the fault, else the warning,
+    else the control state (motor_control.h).
+    */
     struct uavcan_protocol_NodeStatus& status = services_.info.status;
     status.health = esc.fault ? UAVCAN_PROTOCOL_NODESTATUS_HEALTH_CRITICAL :
-                                UAVCAN_PROTOCOL_NODESTATUS_HEALTH_OK;
+                    esc.warning ? UAVCAN_PROTOCOL_NODESTATUS_HEALTH_WARNING :
+                                  UAVCAN_PROTOCOL_NODESTATUS_HEALTH_OK;
     status.mode = UAVCAN_PROTOCOL_NODESTATUS_MODE_OPERATIONAL;
     status.sub_mode = 0u;
     status.vendor_specific_status_code =
-        esc.fault ? esc.fault_detail : (uint16_t)esc.mode;
+        esc.fault ? (uint16_t)esc.fault :
+        esc.warning ? (uint16_t)esc.warning : (uint16_t)esc.state;
 
     /* The transport's and the services' timers have millisecond granularity */
     if (now_us - last_tick_us_ >= 1000u) {
@@ -313,32 +319,36 @@ void EscNode::publish_status_(uint64_t now_us) {
     struct uavcan_equipment_esc_Status msg;
     std::memset(&msg, 0, sizeof(msg));
 
-    const float i2 = esc_.i_dq_a[0] * esc_.i_dq_a[0] +
-                     esc_.i_dq_a[1] * esc_.i_dq_a[1];
-    const float v2 = esc_.v_dq_v[0] * esc_.v_dq_v[0] +
-                     esc_.v_dq_v[1] * esc_.v_dq_v[1];
-    const float power_w = std::sqrt(i2 * v2);
-
+    /*
+    The bus current from the real power the motor takes, so negative while
+    regenerating (review issue 15: this used to be the apparent power |v||i|
+    in line-to-line units, about 15 % high before the power factor).
+    */
     msg.voltage = esc_.vbus_v;
     if (esc_.vbus_v > 1.0f) {
-        msg.current = power_w / esc_.vbus_v;
-        /*
-        Q current of the opposite sign to Q voltage: the power flows back to
-        the bus (regenerative braking).
-        */
-        if (esc_.i_dq_a[1] * esc_.v_dq_v[1] < 0.0f) {
-            msg.current = -msg.current;
-        }
+        msg.current = esc_.power_w / esc_.vbus_v;
     }
     msg.temperature = 273.15f + esc_.temperature_degc;
-    msg.rpm = int32_t(esc_.angular_velocity_rad_per_s * to_rpm_);
 
-    float rating_pct = max_power_w_ > 0.0f ?
-        100.0f * power_w / max_power_w_ : 0.0f;
+    /* Electrical rad/s to mechanical RPM */
+    const float poles = configuration_->get_param_value_by_index(
+        PARAM_MOTOR_NUM_POLES);
+    msg.rpm = int32_t(esc_.angular_velocity_rad_per_s *
+                      (float(60.0 / M_PI) / poles));
+
+    /*
+    Against the most the motor can take, (sqrt(3) / 2) mot_i_max mot_v_max in
+    the firmware's units; the field is 7 bits (it overflowed a uint8 before)
+    */
+    const float max_power_w = 0.866025404f *
+        configuration_->get_param_value_by_index(PARAM_MOTOR_I_MAX) *
+        configuration_->get_param_value_by_index(PARAM_MOTOR_V_MAX);
+    float rating_pct = max_power_w > 0.0f ?
+        100.0f * std::fabs(esc_.power_w) / max_power_w : 0.0f;
     if (!(rating_pct >= 0.0f)) {
         rating_pct = 0.0f;
     } else if (rating_pct > 127.0f) {
-        rating_pct = 127.0f;    /* the field is 7 bits */
+        rating_pct = 127.0f;
     }
     msg.power_rating_pct = (uint8_t)rating_pct;
     msg.esc_index = esc_index_();
@@ -536,21 +546,25 @@ void EscNode::on_execute_opcode_(dc_node_t* node, const dc_transfer_t* t,
         return;
     }
 
-    /* Only while stopped: writing the flash stalls the main loop */
+    /*
+    SAVE and ERASE: answered once the supervisor has written the flash with
+    the bridge off (finish_param_write), or at once if the motor is armed or
+    another write is waiting.
+    */
     resp.argument = 0;
     resp.ok = false;
-    if (self->stopped_() &&
-            req.opcode ==
-                UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_OPCODE_SAVE) {
-        self->configuration_->write_params();
-        resp.ok = true;
-    } else if (self->stopped_() &&
-               req.opcode ==
-                   UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_OPCODE_ERASE) {
-        /* Every parameter back to its default, then save */
-        self->configuration_->reset_params();
-        self->configuration_->write_params();
-        resp.ok = true;
+    if (self->stopped_() && self->param_write_ == SUPERVISOR_FLASH_NONE &&
+            (req.opcode ==
+                 UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_OPCODE_SAVE ||
+             req.opcode ==
+                 UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_OPCODE_ERASE)) {
+        self->param_write_ =
+            req.opcode == UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_OPCODE_SAVE ?
+            SUPERVISOR_FLASH_SAVE : SUPERVISOR_FLASH_ERASE;
+        self->param_write_transfer_ = *t;
+        self->param_write_transfer_.payload = NULL;
+        self->param_write_transfer_.length = 0u;
+        return;
     }
 
     uint8_t buffer[UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_RESPONSE_MAX_SIZE];
@@ -560,6 +574,27 @@ void EscNode::on_execute_opcode_(dc_node_t* node, const dc_transfer_t* t,
         (void)dc_respond(node, t,
                          UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_RESPONSE_CRC_SEED,
                          buffer, (uint16_t)length, self->now_us_);
+    }
+}
+
+
+void EscNode::finish_param_write(bool ok) {
+    struct uavcan_protocol_param_ExecuteOpcodeResponse resp;
+
+    if (param_write_ == SUPERVISOR_FLASH_NONE) {
+        return;
+    }
+    param_write_ = SUPERVISOR_FLASH_NONE;
+    resp.argument = 0;
+    resp.ok = ok;
+
+    uint8_t buffer[UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_RESPONSE_MAX_SIZE];
+    const int32_t length = dc_encode_uavcan_protocol_param_ExecuteOpcodeResponse(
+        &resp, buffer, NODE_TAO);
+    if (length >= 0) {
+        (void)dc_respond(&node_, &param_write_transfer_,
+                         UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_RESPONSE_CRC_SEED,
+                         buffer, (uint16_t)length, now_us_);
     }
 }
 

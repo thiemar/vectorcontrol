@@ -61,47 +61,35 @@ uint8_t drv8305_write_settings(
 }
 
 
-uint32_t drv8305_fault_status(drv8305_read_t read) {
-    uint16_t status;
+struct drv8305_status_t drv8305_read_status(drv8305_read_t read) {
+    struct drv8305_status_t status;
+    uint16_t value;
 
-    status = read(DRV8305_OV_VDS_FAULT_ADDR);
-    if (status) {
-        return 0x1000u | (status & 0xFFFu);
-    }
+    const uint16_t warning = uint16_t(read(DRV8305_WARN_ADDR) & 0x7FFu);
+    status.warning = (warning & DRV8305_WARN_MASK) ?
+                     0x4000u | (warning & DRV8305_WARN_MASK) : 0u;
 
-    status = read(DRV8305_IC_FAULT_ADDR);
-    if (status) {
-        return 0x2000u | (status & 0xFFFu);
-    }
-
-    status = read(DRV8305_DRV_FAULT_ADDR);
-    if (status) {
-        return 0x3000u | (status & 0xFFFu);
-    }
-
-    status = read(DRV8305_WARN_ADDR);
-    if (status) {
-        return 0x4000u | (status & 0xFFFu);
-    }
-
-    return 0u;
-}
-
-
-uint32_t drv8305_clear_faults(
-    const struct drv8305_settings_t& settings,
-    drv8305_read_t read,
-    drv8305_write_t write,
-    uint32_t max_attempts
-) {
-    uint32_t status, attempt;
-
-    status = drv8305_fault_status(read);
-    for (attempt = 0; status && attempt < max_attempts; attempt++) {
-        write(DRV8305_IC_OP_ADDR,
-              uint16_t((settings.ic_op | DRV8305_CLR_FLTS) & 0x7FFu));
-        status = drv8305_fault_status(read);
+    status.fault = 0u;
+    if ((value = uint16_t(read(DRV8305_OV_VDS_FAULT_ADDR) & 0x7FFu)) != 0u) {
+        status.fault = 0x1000u | value;
+    } else if ((value = uint16_t(read(DRV8305_IC_FAULT_ADDR) & 0x7FFu)) != 0u) {
+        status.fault = 0x2000u | value;
+    } else if ((value = uint16_t(read(DRV8305_DRV_FAULT_ADDR) & 0x7FFu)) != 0u) {
+        status.fault = 0x3000u | value;
+    } else if (warning & DRV8305_WARN_FAULT) {
+        status.fault = DRV8305_STATUS_FAULT_ONLY;
     }
 
     return status;
+}
+
+
+struct drv8305_status_t drv8305_clear_faults(
+    const struct drv8305_settings_t& settings,
+    drv8305_read_t read,
+    drv8305_write_t write
+) {
+    write(DRV8305_IC_OP_ADDR,
+          uint16_t((settings.ic_op | DRV8305_CLR_FLTS) & 0x7FFu));
+    return drv8305_read_status(read);
 }

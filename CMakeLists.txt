@@ -26,17 +26,18 @@ set(VC_SW_VERSION_MINOR ${PROJECT_VERSION_MINOR})
 set(VC_WARNINGS -Wall -Wextra -Wshadow -Wdouble-promotion)
 set(VC_HOST_SANITIZERS -fsanitize=address,undefined -fno-omit-frame-pointer)
 
-# Portable control, estimation, protection, driver, parameter and DroneCAN node code: built
-# identically for the host tests and every board. Nothing here touches registers.
+# Portable code: the control core, the supervisor, the parameters, the DroneCAN node and the
+# gate driver protocol, built identically for the host tests and every board. Nothing here
+# touches registers.
 set(VC_CORE_SOURCES
     app/src/command.cpp
     app/src/configuration.cpp
-    app/src/control.cpp
-    app/src/controller.cpp
     app/src/drv8305.cpp
-    app/src/estimator.cpp
+    app/src/identifier.cpp
+    app/src/motor_control.cpp
     app/src/node.cpp
     app/src/protection.cpp
+    app/src/supervisor.cpp
 )
 
 if(VC_CHIP STREQUAL "host")

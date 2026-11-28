@@ -104,6 +104,7 @@ void MotorControl::init(const struct control_limits_t& limits) {
     std::memset(&params_, 0, sizeof(params_));
     std::memset(&config_, 0, sizeof(config_));
     params_revision_ = 0u;
+    params_sequence_ = 0u;       /* nothing written yet */
     have_params_ = false;
 
     fault_ = 0u;
@@ -137,10 +138,13 @@ void MotorControl::set_params(const struct control_params_t& params,
 }
 
 
-/* The latest parameters. False if the main loop was part way through a write. */
+/*
+The latest parameters. False if there are none yet, or the main loop was part
+way through a write.
+*/
 bool MotorControl::take_params_(void) {
     struct params_message_t message;
-    if (!params_in_.try_read(message)) {
+    if (params_in_.sequence() == 0u || !params_in_.try_read(message)) {
         return false;
     }
     /*
@@ -149,6 +153,7 @@ bool MotorControl::take_params_(void) {
     */
     params_ = message.params;
     params_revision_ = message.revision;
+    params_sequence_ = params_in_.sequence();
     have_params_ = true;
     identified_ = false;
     derive(params_, params_.rs_r, params_.ls_h, limits_, config_);
@@ -449,6 +454,14 @@ coast, the disarmed state is TRACK (zero current), once R and L are known.
 */
 void MotorControl::disarmed_step_(float vbus) {
     if (state_ == CONTROL_OFF) {
+        /*
+        With the bridge off nothing depends on the parameters: take a change
+        now, so the disarmed behaviour (tracking where the board cannot
+        coast, beeps) follows it too. An arm takes them again regardless.
+        */
+        if (params_in_.sequence() != params_sequence_) {
+            (void)take_params_();
+        }
         observer_.reset(0.0f, 0.0f, config_.phi0_v_s_per_rad);
         current_.reset();
         locked_ = false;
@@ -480,11 +493,11 @@ void MotorControl::disarmed_step_(float vbus) {
     }
 
     if (state_ == CONTROL_OFF) {
-        if (!have_params_ && !take_params_()) {
+        if (!have_params_) {
             return;
         }
         const bool want_track = cmd_.track || !limits_.can_coast;
-        if (vbus < limits_.vbus_min_v || probe_holdoff_) {
+        if (vbus < limits_.vbus_min_v || probe_holdoff_ || cmd_.park) {
             return;
         }
         if (want_track && (trusted_() || cmd_.track)) {
@@ -494,7 +507,9 @@ void MotorControl::disarmed_step_(float vbus) {
         }
     } else if (state_ == CONTROL_TRACK) {
         purpose_ = PURPOSE_TRACK;
-        if (!cmd_.track && limits_.can_coast) {
+        if ((!cmd_.track && limits_.can_coast) ||
+                (cmd_.park && !locked_)) {
+            /* Parked once at rest: a turning rotor is tracked meanwhile */
             enter_(CONTROL_OFF);
         }
     }
@@ -797,10 +812,15 @@ void MotorControl::write_telemetry_(float vbus) {
 
     t.steps = steps_;
     t.state = state_;
+    t.armed = state_ == CONTROL_RUN || state_ == CONTROL_STOP ||
+              state_ == CONTROL_IDENTIFY ||
+              ((state_ == CONTROL_PROBE || state_ == CONTROL_TRACK) &&
+               purpose_ == PURPOSE_RUN);
     t.bridge_on = state_ != CONTROL_OFF && state_ != CONTROL_FAULT;
     t.locked = locked_;
     t.stationary = stationary_;
     t.direction = int8_t(mirror * float(direction_));
+    t.reverse = params_.reverse;
     t.fault = fault_;
     t.omega_rad_per_s = mirror * observer_.omega();
     t.angle_rad = mirror * observer_.theta();

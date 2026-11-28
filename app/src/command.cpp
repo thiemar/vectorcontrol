@@ -1,5 +1,5 @@
 /*
-Copyright (C) 2014-2015 Thiemar Pty Ltd
+Copyright (C) 2014-2026 Thiemar Pty Ltd
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -20,75 +20,25 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
-#include <algorithm>
 #include "command.h"
 
 
-float command_voltage_from_raw(
-    int16_t raw,
-    float vbus_v,
-    const struct motor_params_t& motor_params
-) {
-    float setpoint;
-
-    /* Scale 0-8191 to represent 0 to maximum voltage. */
-    setpoint = std::min(motor_params.max_voltage_v, vbus_v) *
-               float(raw) * float(1.0 / 8192.0);
-    if (raw > 0 && setpoint < motor_params.accel_voltage_v) {
-        setpoint = motor_params.accel_voltage_v;
+void ThrottleCommand::receive(int16_t raw, uint32_t now_ms) {
+    last_ms_ = now_ms;
+    if (raw == 0) {
+        active_ = false;
+        throttle_ = 0.0f;
+    } else {
+        active_ = true;
+        throttle_ = raw > 0 ? float(raw) * float(1.0 / 8191.0) :
+                              float(raw) * float(1.0 / 8192.0);
     }
-    if (raw < 0 && setpoint > -motor_params.accel_voltage_v) {
-        setpoint = -motor_params.accel_voltage_v;
-    }
-
-    return setpoint;
 }
 
 
-struct command_decision_t command_decide(
-    enum controller_mode_t mode,
-    bool fault,
-    bool enumeration_active,
-    const struct throttle_command_t& command,
-    float vbus_v,
-    const struct motor_params_t& motor_params,
-    uint32_t now_ms,
-    uint32_t last_update_ms
-) {
-    struct command_decision_t decision;
-
-    decision.action = COMMAND_NONE;
-    decision.voltage_setpoint_v = 0.0f;
-    decision.refresh = false;
-
-    /*
-    Commands are ignored after a fault, while the motor is aborting, and while
-    enumeration is active.
-    */
-    if (command.received && !fault && mode != CONTROLLER_ABORTING &&
-            !enumeration_active) {
-        decision.refresh = true;
-        if (command.raw != 0) {
-            decision.action = COMMAND_RUN;
-            decision.voltage_setpoint_v =
-                command_voltage_from_raw(command.raw, vbus_v, motor_params);
-        } else if (mode == CONTROLLER_VOLTAGE || mode == CONTROLLER_IDLING) {
-            /*
-            Zero is an explicit stop (flight controllers send it to disarm or
-            cut throttle), so spin down now rather than at the timeout.
-            */
-            decision.action = COMMAND_STOP;
-        }
-    } else if (mode != CONTROLLER_STOPPED && mode != CONTROLLER_STOPPING &&
-               mode != CONTROLLER_ABORTING &&
-               mode != CONTROLLER_IDENTIFYING &&
-               now_ms - last_update_ms > THROTTLE_TIMEOUT_MS) {
-        /*
-        Stop gracefully if the present command mode doesn't provide an
-        updated setpoint in the required period.
-        */
-        decision.action = COMMAND_STOP;
+void ThrottleCommand::update(uint32_t now_ms) {
+    if (active_ && now_ms - last_ms_ > COMMAND_TIMEOUT_MS) {
+        active_ = false;
+        throttle_ = 0.0f;
     }
-
-    return decision;
 }

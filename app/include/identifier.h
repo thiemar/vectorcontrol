@@ -25,13 +25,13 @@ SOFTWARE.
 #include <cstdint>
 
 
-/* The test signal limits, from the board (PE_* in board.h) */
+/* The test signal limits, from the board (BOARD_IDENTIFY_* in board.h) */
 struct identifier_limits_t {
     float start_frequency_hz;  /* first AC test; each next one is half */
     float min_voltage_v;
     float start_voltage_v;
     float max_voltage_v;
-    float min_current_a;       /* rms in each test */
+    float min_current_a;       /* current amplitude in each test */
     float max_current_a;
 };
 

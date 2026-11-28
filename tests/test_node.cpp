@@ -62,7 +62,6 @@ public:
     {
         erase_param_storage();
         configuration_ = new Configuration();
-        configuration_->read_motor_params(motor_params_);
 
         node_identity_t identity;
         identity.name = "com.thiemar.s2740vc-v1";
@@ -75,10 +74,10 @@ public:
         std::memcpy(identity.unique_id, kUniqueId, sizeof(kUniqueId));
 
         esc_ = new EscNode();
-        CHECK(esc_->init(*configuration_, motor_params_, identity, esc_node_id, 1234u, now_us));
+        CHECK(esc_->init(*configuration_, identity, esc_node_id, 1234u, now_us));
 
         std::memset(&state, 0, sizeof(state));
-        state.mode = CONTROLLER_STOPPED;
+        state.state = CONTROL_OFF;
         state.vbus_v = 16.0f;
         state.temperature_degc = 30.0f;
 
@@ -143,6 +142,30 @@ public:
         now_us += advance_us;
         esc_->update(state, now_us);
         flush();
+    }
+
+    // What main.cpp does with the supervisor's answer to a SAVE or ERASE: the write (the
+    // bridge is off by then), then the response
+    void service_param_write(bool ok = true)
+    {
+        const supervisor_flash_t request = esc_->param_write_request();
+        if (request == SUPERVISOR_FLASH_NONE) {
+            return;
+        }
+        if (ok) {
+            if (request == SUPERVISOR_FLASH_ERASE) {
+                configuration_->reset_params();
+            }
+            configuration_->write_params();
+        }
+        esc_->finish_param_write(ok);
+        flush();
+    }
+
+    void set_armed(bool armed)
+    {
+        state.armed = armed;
+        state.state = armed ? CONTROL_RUN : CONTROL_OFF;
     }
 
     void flush()
@@ -228,7 +251,7 @@ public:
     }
 
     uint64_t now_us = 1000000;
-    node_esc_state_t state;
+    esc_state_t state;
     Received rx;
 
 private:
@@ -301,7 +324,6 @@ private:
     }
 
     Configuration* configuration_;
-    motor_params_t motor_params_;
     EscNode* esc_;
     dc_node_t peer_;
     dc_subscription_t peer_subscriptions_[11];
@@ -344,19 +366,25 @@ void node_status_reports_health_and_mode()
     CHECK(bus.rx.node_status_source == kEscId);
     CHECK(bus.rx.node_status_msg.health == UAVCAN_PROTOCOL_NODESTATUS_HEALTH_OK);
     CHECK(bus.rx.node_status_msg.mode == UAVCAN_PROTOCOL_NODESTATUS_MODE_OPERATIONAL);
-    CHECK(bus.rx.node_status_msg.vendor_specific_status_code == CONTROLLER_STOPPED);
+    CHECK(bus.rx.node_status_msg.vendor_specific_status_code == CONTROL_OFF);
 
     // Every 900 ms
     const int before = bus.rx.node_status;
     for (int i = 0; i < 1800; i++) bus.step();
     CHECK(bus.rx.node_status - before == 2);
 
-    // A fault: critical, with the fault detail as the vendor code
-    bus.state.fault = true;
-    bus.state.fault_detail = 0x0042;
+    // A gate driver warning: WARNING, with the warning as the vendor code (review issue 18)
+    bus.state.warning = 0x4008u;
+    for (int i = 0; i < 901; i++) bus.step();
+    CHECK(bus.rx.node_status_msg.health == UAVCAN_PROTOCOL_NODESTATUS_HEALTH_WARNING);
+    CHECK(bus.rx.node_status_msg.vendor_specific_status_code == 0x4008u);
+
+    // A fault: critical, with the fault code as the vendor code, over any warning
+    bus.state.fault = 0x5001u;
+    bus.state.state = CONTROL_FAULT;
     for (int i = 0; i < 901; i++) bus.step();
     CHECK(bus.rx.node_status_msg.health == UAVCAN_PROTOCOL_NODESTATUS_HEALTH_CRITICAL);
-    CHECK(bus.rx.node_status_msg.vendor_specific_status_code == 0x0042);
+    CHECK(bus.rx.node_status_msg.vendor_specific_status_code == 0x5001u);
 }
 
 void raw_command_follows_esc_index()
@@ -468,12 +496,22 @@ void execute_opcode_saves_only_when_stopped()
     Bus bus(kEscId);
     uavcan_protocol_param_ExecuteOpcodeRequest req{};
     req.opcode = UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_OPCODE_SAVE;
+    const auto send = [&]() {
+        bus.request(UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_ID,
+                    UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_CRC_SEED, req,
+                    dc_encode_uavcan_protocol_param_ExecuteOpcodeRequest,
+                    UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_MAX_SIZE);
+    };
 
+    // Disarmed: the request waits for the supervisor's write (review issue 19), then is
+    // answered
     bus.get_set("esc_index", 0, integer_value(4));
-    bus.request(UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_ID,
-                UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_CRC_SEED, req,
-                dc_encode_uavcan_protocol_param_ExecuteOpcodeRequest,
-                UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_MAX_SIZE);
+    send();
+    CHECK(bus.rx.execute_opcode == 0);
+    CHECK(bus.esc().param_write_request() == SUPERVISOR_FLASH_SAVE);
+    CHECK(param_storage_writes == 0);
+    bus.service_param_write();
+    CHECK(bus.esc().param_write_request() == SUPERVISOR_FLASH_NONE);
     CHECK(bus.rx.execute_opcode == 1);
     CHECK(bus.rx.execute_opcode_resp.ok);
     CHECK(param_storage_writes == 1);
@@ -482,25 +520,31 @@ void execute_opcode_saves_only_when_stopped()
         CHECK(reloaded.get_param_value_by_index(PARAM_UAVCAN_ESC_INDEX) == 4.0f);
     }
 
-    // Running: refused, nothing written
-    bus.state.mode = CONTROLLER_VOLTAGE;
+    // Armed: refused at once, nothing written
+    bus.set_armed(true);
     bus.step();
-    bus.request(UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_ID,
-                UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_CRC_SEED, req,
-                dc_encode_uavcan_protocol_param_ExecuteOpcodeRequest,
-                UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_MAX_SIZE);
+    send();
     CHECK(bus.rx.execute_opcode == 2);
+    CHECK(!bus.rx.execute_opcode_resp.ok);
+    CHECK(bus.esc().param_write_request() == SUPERVISOR_FLASH_NONE);
+    CHECK(param_storage_writes == 1);
+
+    // The supervisor refusing (the motor armed while it waited): answered not ok
+    bus.set_armed(false);
+    bus.step();
+    send();
+    CHECK(bus.esc().param_write_request() == SUPERVISOR_FLASH_SAVE);
+    bus.service_param_write(false);
+    CHECK(bus.rx.execute_opcode == 3);
     CHECK(!bus.rx.execute_opcode_resp.ok);
     CHECK(param_storage_writes == 1);
 
     // Erase: defaults, saved
-    bus.state.mode = CONTROLLER_STOPPED;
-    bus.step();
     req.opcode = UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_OPCODE_ERASE;
-    bus.request(UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_ID,
-                UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_CRC_SEED, req,
-                dc_encode_uavcan_protocol_param_ExecuteOpcodeRequest,
-                UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE_REQUEST_MAX_SIZE);
+    send();
+    CHECK(bus.esc().param_write_request() == SUPERVISOR_FLASH_ERASE);
+    bus.service_param_write();
+    CHECK(bus.rx.execute_opcode == 4);
     CHECK(bus.rx.execute_opcode_resp.ok);
     CHECK(bus.configuration().get_param_value_by_index(PARAM_UAVCAN_ESC_INDEX) == 0.0f);
     CHECK(param_storage_writes == 2);
@@ -516,7 +560,7 @@ void begin_firmware_update_hands_over_when_stopped()
     std::memcpy(req.image_file_remote_path.path.data, path, sizeof(path) - 1);
 
     // Running: refused
-    bus.state.mode = CONTROLLER_VOLTAGE;
+    bus.set_armed(true);
     bus.step();
     bus.request(UAVCAN_PROTOCOL_FILE_BEGINFIRMWAREUPDATE_REQUEST_ID,
                 UAVCAN_PROTOCOL_FILE_BEGINFIRMWAREUPDATE_REQUEST_CRC_SEED, req,
@@ -527,7 +571,7 @@ void begin_firmware_update_hands_over_when_stopped()
           UAVCAN_PROTOCOL_FILE_BEGINFIRMWAREUPDATE_RESPONSE_ERROR_INVALID_MODE);
     CHECK(bus.esc().restart_request() == NODE_RESTART_NONE);
 
-    bus.state.mode = CONTROLLER_STOPPED;
+    bus.set_armed(false);
     bus.step();
     bus.request(UAVCAN_PROTOCOL_FILE_BEGINFIRMWAREUPDATE_REQUEST_ID,
                 UAVCAN_PROTOCOL_FILE_BEGINFIRMWAREUPDATE_REQUEST_CRC_SEED, req,
@@ -604,14 +648,14 @@ void enumeration()
           UAVCAN_PROTOCOL_ENUMERATION_BEGIN_RESPONSE_ERROR_INVALID_PARAMETER);
     CHECK(!bus.esc().enumeration_active());
 
-    bus.state.mode = CONTROLLER_VOLTAGE;
+    bus.set_armed(true);
     bus.step();
     bus.begin_enumeration("esc_index", 10);
     CHECK(bus.rx.enumeration_begin_resp.error ==
           UAVCAN_PROTOCOL_ENUMERATION_BEGIN_RESPONSE_ERROR_INVALID_MODE);
     CHECK(!bus.esc().enumeration_active());
 
-    bus.state.mode = CONTROLLER_STOPPED;
+    bus.set_armed(false);
     bus.step();
     bus.begin_enumeration("esc_index", 10);
     CHECK(bus.rx.enumeration_begin_resp.error ==
@@ -657,7 +701,7 @@ void enumeration()
 void esc_status_messages()
 {
     Bus bus(kEscId);
-    bus.state.mode = CONTROLLER_VOLTAGE;
+    bus.set_armed(true);
     bus.state.vbus_v = 16.0f;
     bus.state.temperature_degc = 40.0f;
     bus.state.i_dq_a[0] = 0.0f;
@@ -666,6 +710,8 @@ void esc_status_messages()
     bus.state.v_dq_v[1] = 8.0f;
     bus.state.angular_velocity_rad_per_s = 1000.0f;
     bus.state.current_setpoint_a = 9.0f;
+    // Real power, (sqrt(3) / 2) (v_d i_d + v_q i_q) in the firmware's units (review issue 15)
+    bus.state.power_w = float(0.8660254037844386 * 80.0);
     bus.state.angle_rad = 1.5f;
 
     // 50 ms intervals by default (int_status, int_ext_status)
@@ -675,7 +721,9 @@ void esc_status_messages()
 
     const auto& s = bus.rx.esc_status_msg;
     CHECK_NEAR(s.voltage, 16.0, 0.01);
-    CHECK_NEAR(s.current, 80.0 / 16.0, 0.01);
+    CHECK_NEAR(s.current, 0.8660254037844386 * 80.0 / 16.0, 0.01);
+    // Against (sqrt(3) / 2) mot_i_max mot_v_max = 0.866 * 40 * 14.8 W
+    CHECK(s.power_rating_pct == uint8_t(100.0 * 80.0 / (40.0 * 14.8)));
     CHECK_NEAR(s.temperature, 313.15, 0.126);  // float16 steps are 0.25 K here
     // 14 poles: electrical rad/s * 60 / (pi * 14)
     CHECK(s.rpm == int32_t(1000.0f * float(60.0 / M_PI) / 14.0f));
@@ -690,6 +738,7 @@ void esc_status_messages()
 
     // Regenerative braking: current flows back, negative
     bus.state.i_dq_a[1] = -10.0f;
+    bus.state.power_w = -bus.state.power_w;
     for (int i = 0; i < 60; i++) bus.step();
     CHECK(bus.rx.esc_status_msg.current < 0.0f);
 

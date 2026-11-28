@@ -27,8 +27,8 @@ SOFTWARE.
 #include <cstdint>
 
 #include "dronecan.h"
-#include "command.h"
 #include "configuration.h"
+#include "supervisor.h"
 
 
 /*
@@ -39,7 +39,10 @@ it touches no hardware, so the host tests run it as it runs on the board.
 
 Received: esc.RawCommand and indication.BeepCommand; param.GetSet,
 param.ExecuteOpcode, file.BeginFirmwareUpdate, RestartNode, GetNodeInfo and
-enumeration.Begin requests. Published: NodeStatus, esc.Status and
+enumeration.Begin requests. A GetSet takes effect at once in RAM (the motor
+and control parameters at the next arm, see configuration.h); SAVE and ERASE
+are answered once the supervisor has written the flash, and refused, like
+restarts, updates and enumeration, while the motor is armed. Published: NodeStatus, esc.Status and
 thiemar.equipment.esc.Status (intervals and data type ID from the
 parameters), enumeration.Indication. A node that starts without a node ID
 (the bootloader found no allocator) requests one by dynamic allocation, and
@@ -55,22 +58,6 @@ ignores throttle and beep commands until it has one.
 /* Transmit queue, in frames, and the arena holding it and the receive buffers */
 #define NODE_TX_CAPACITY 40u
 #define NODE_ARENA_SIZE 3072u
-
-
-/* The ESC state the node reports, sampled by the main loop */
-struct node_esc_state_t {
-    enum controller_mode_t mode;
-    bool fault;
-    uint16_t fault_detail;          /* NodeStatus vendor code while faulted */
-    float i_dq_a[2];
-    float v_dq_v[2];
-    float current_setpoint_a;
-    float angle_rad;
-    float angular_velocity_rad_per_s;     /* electrical */
-    float enumeration_velocity_rad_per_s;
-    float vbus_v;
-    float temperature_degc;
-};
 
 
 struct node_identity_t {
@@ -99,7 +86,6 @@ public:
     transport does not fit NODE_ARENA_SIZE.
     */
     bool init(Configuration& configuration,
-              const struct motor_params_t& motor_params,
               const struct node_identity_t& identity, uint8_t node_id,
               uint32_t random_seed, uint64_t now_us);
 
@@ -116,7 +102,7 @@ public:
     Call every main loop iteration with the current ESC state: publishes the
     status messages, runs the allocation and enumeration timers.
     */
-    void update(const struct node_esc_state_t& esc, uint64_t now_us);
+    void update(const struct esc_state_t& esc, uint64_t now_us);
 
     uint8_t node_id(void) const { return node_.node_id; }
 
@@ -128,6 +114,15 @@ public:
     bool enumeration_active(void) const { return enumeration_active_; }
 
     enum node_restart_t restart_request(void) const { return restart_; }
+
+    /*
+    param.ExecuteOpcode SAVE or ERASE waits for the supervisor (the flash can
+    only be written with the bridge off): the request, then the answer.
+    */
+    enum supervisor_flash_t param_write_request(void) const {
+        return param_write_;
+    }
+    void finish_param_write(bool ok);
     uint8_t update_server(void) const { return update_server_; }
     const char* update_path(void) const { return update_path_; }
 
@@ -150,15 +145,13 @@ private:
                                       void* user);
     static uint32_t random_(void* user);
 
-    bool stopped_(void) const { return esc_.mode == CONTROLLER_STOPPED; }
+    bool stopped_(void) const { return !esc_.armed; }
     uint8_t esc_index_(void);
     void publish_status_(uint64_t now_us);
     void publish_extended_status_(uint64_t now_us);
     void update_enumeration_(uint64_t now_us);
 
     Configuration* configuration_;
-    float to_rpm_;
-    float max_power_w_;
 
     dc_node_t node_;
     dc_services_t services_;
@@ -168,7 +161,7 @@ private:
     uint64_t now_us_;
     uint64_t last_tick_us_;
 
-    struct node_esc_state_t esc_;
+    struct esc_state_t esc_;
     uint64_t status_time_us_;
     uint64_t extended_status_time_us_;
 
@@ -182,6 +175,8 @@ private:
     uint64_t enumeration_deadline_us_;
 
     enum node_restart_t restart_;
+    enum supervisor_flash_t param_write_;
+    dc_transfer_t param_write_transfer_;    /* the request's header, to answer it */
     uint8_t update_server_;
     char update_path_[201];
 };

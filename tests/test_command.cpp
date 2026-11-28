@@ -1,132 +1,93 @@
-// Review issue 3: a zero RawCommand used to be treated as "no command", so the last nonzero
-// voltage stayed applied until the 500 ms throttle timeout. Zero now stops the motor at once.
-#include <initializer_list>
-
+// The throttle (command.h). Review issue 3: a zero RawCommand used to be treated as "no
+// command", so the last nonzero voltage stayed applied until the 500 ms throttle timeout. Zero
+// now stops the motor at once; a stale command times out.
 #include "check.hpp"
 #include "command.h"
 
 namespace {
 
-motor_params_t params()
+void zero_stops_at_once()
 {
-    motor_params_t mp{};
-    mp.max_voltage_v = 14.8f;
-    mp.accel_voltage_v = 1.0f;
-    mp.max_current_a = 40.0f;
-    return mp;
+    ThrottleCommand c;
+    c.reset();
+    c.receive(4096, 1000u);
+    c.update(1000u);
+    CHECK(c.run());
+    c.receive(0, 1002u);
+    c.update(1002u);
+    CHECK(!c.run());
+    CHECK(c.throttle() == 0.0f);
 }
 
-throttle_command_t cmd(int16_t raw) { return {true, raw}; }
-const throttle_command_t kNone = {false, 0};
-
-void zero_command_stops_a_running_motor_immediately()
+void scaling_covers_both_directions()
 {
-    const motor_params_t mp = params();
-    for (controller_mode_t mode : {CONTROLLER_VOLTAGE, CONTROLLER_IDLING}) {
-        command_decision_t d = command_decide(mode, false, false, cmd(0), 16.0f, mp, 1000u, 990u);
-        CHECK(d.action == COMMAND_STOP);
-        CHECK(d.refresh);
-        CHECK(d.voltage_setpoint_v == 0.0f);
-    }
+    ThrottleCommand c;
+    c.reset();
+    c.receive(8191, 0u);
+    CHECK_NEAR(c.throttle(), 1.0f, 1e-7);
+    c.receive(-8192, 0u);
+    CHECK_NEAR(c.throttle(), -1.0f, 1e-7);
+    c.receive(4096, 0u);
+    CHECK_NEAR(c.throttle(), 4096.0 / 8191.0, 1e-7);
+    c.receive(-1, 0u);
+    CHECK(c.run());
+    CHECK(c.throttle() < 0.0f);
 }
 
-void zero_command_while_stopped_does_nothing()
+void stale_commands_time_out_after_500_ms()
 {
-    const motor_params_t mp = params();
-    for (controller_mode_t mode : {CONTROLLER_STOPPED, CONTROLLER_STOPPING}) {
-        command_decision_t d = command_decide(mode, false, false, cmd(0), 16.0f, mp, 1000u, 0u);
-        CHECK(d.action == COMMAND_NONE);
-        CHECK(d.refresh);
-    }
+    ThrottleCommand c;
+    c.reset();
+    c.receive(2000, 1000u);
+    c.update(1500u);
+    CHECK(c.run());
+    c.update(1501u);
+    CHECK(!c.run());
+    CHECK(c.throttle() == 0.0f);
+    // A fresh command runs again
+    c.receive(2000, 1600u);
+    c.update(1600u);
+    CHECK(c.run());
 }
 
-void nonzero_command_runs_with_the_scaled_voltage()
+void timeout_survives_the_millisecond_counter_wrapping()
 {
-    const motor_params_t mp = params();
-    command_decision_t d =
-        command_decide(CONTROLLER_STOPPED, false, false, cmd(4096), 12.0f, mp, 0u, 0u);
-    CHECK(d.action == COMMAND_RUN);
-    CHECK(d.refresh);
-    // Half of the lower of Vbus (12 V) and mot_v_max (14.8 V)
-    CHECK_NEAR(d.voltage_setpoint_v, 6.0f, 1e-5);
-
-    // Small commands are raised to the acceleration voltage so the motor starts
-    CHECK_NEAR(command_voltage_from_raw(1, 12.0f, mp), 1.0f, 1e-6);
-    CHECK_NEAR(command_voltage_from_raw(-1, 12.0f, mp), -1.0f, 1e-6);
-    // Full scale is limited by mot_v_max
-    CHECK_NEAR(command_voltage_from_raw(8191, 24.0f, mp), 14.8f * 8191.0f / 8192.0f, 1e-4);
+    ThrottleCommand c;
+    c.reset();
+    c.receive(2000, 0xFFFFFF00u);
+    c.update(0x00000010u);  // 272 ms later
+    CHECK(c.run());
+    c.update(0x00000200u);  // 768 ms later
+    CHECK(!c.run());
 }
 
-void missing_commands_time_out_after_500_ms()
-{
-    const motor_params_t mp = params();
-    command_decision_t d =
-        command_decide(CONTROLLER_VOLTAGE, false, false, kNone, 16.0f, mp, 1500u, 1000u);
-    CHECK(d.action == COMMAND_NONE);
-    CHECK(!d.refresh);
-    d = command_decide(CONTROLLER_VOLTAGE, false, false, kNone, 16.0f, mp, 1501u, 1000u);
-    CHECK(d.action == COMMAND_STOP);
-    CHECK(!d.refresh);
-    // Already stopping or stopped: nothing to do
-    d = command_decide(CONTROLLER_STOPPING, false, false, kNone, 16.0f, mp, 5000u, 1000u);
-    CHECK(d.action == COMMAND_NONE);
-    d = command_decide(CONTROLLER_STOPPED, false, false, kNone, 16.0f, mp, 5000u, 1000u);
-    CHECK(d.action == COMMAND_NONE);
-}
-
-void commands_ignored_on_fault_abort_and_enumeration()
-{
-    const motor_params_t mp = params();
-    command_decision_t d =
-        command_decide(CONTROLLER_STOPPED, true, false, cmd(4096), 16.0f, mp, 0u, 0u);
-    CHECK(d.action == COMMAND_NONE);
-    CHECK(!d.refresh);
-    d = command_decide(CONTROLLER_ABORTING, false, false, cmd(4096), 16.0f, mp, 0u, 0u);
-    CHECK(d.action == COMMAND_NONE);
-    d = command_decide(CONTROLLER_STOPPED, false, true, cmd(4096), 16.0f, mp, 0u, 0u);
-    CHECK(d.action == COMMAND_NONE);
-    CHECK(!d.refresh);
-}
-
-// The main loop's use of command_decide, over time: run at half throttle, then the flight
-// controller sends zero (disarm). The motor must start stopping on the first zero, not 500 ms
-// later.
+// RawCommand every 2 ms at half throttle, then the flight controller sends zero (disarm): the
+// motor must stop on the first zero, not 500 ms later
 void disarm_sequence_stops_on_the_first_zero()
 {
-    const motor_params_t mp = params();
-    controller_mode_t mode = CONTROLLER_STOPPED;
-    uint32_t last_update = 0u;
+    ThrottleCommand c;
+    c.reset();
     uint32_t stop_time = 0u;
+    bool was_running = false;
     for (uint32_t t = 0u; t < 2000u; t++) {
-        // RawCommand at 400 Hz-ish: every 2 ms
-        throttle_command_t c = kNone;
         if (t % 2u == 0u) {
-            c = cmd(t < 1000u ? 4096 : 0);
+            c.receive(t < 1000u ? 4096 : 0, t);
         }
-        command_decision_t d = command_decide(mode, false, false, c, 16.0f, mp, t, last_update);
-        if (d.refresh) {
-            last_update = t;
+        c.update(t);
+        if (was_running && !c.run() && !stop_time) {
+            stop_time = t;
         }
-        if (d.action == COMMAND_RUN) {
-            mode = CONTROLLER_VOLTAGE;
-        } else if (d.action == COMMAND_STOP) {
-            mode = CONTROLLER_STOPPING;
-            if (!stop_time) {
-                stop_time = t;
-            }
-        }
+        was_running = c.run();
     }
-    CHECK(mode == CONTROLLER_STOPPING);
     CHECK(stop_time == 1000u);
 }
 
 }  // namespace
 
 TEST_MAIN({
-    zero_command_stops_a_running_motor_immediately();
-    zero_command_while_stopped_does_nothing();
-    nonzero_command_runs_with_the_scaled_voltage();
-    missing_commands_time_out_after_500_ms();
-    commands_ignored_on_fault_abort_and_enumeration();
+    zero_stops_at_once();
+    scaling_covers_both_directions();
+    stale_commands_time_out_after_500_ms();
+    timeout_survives_the_millisecond_counter_wrapping();
     disarm_sequence_stops_on_the_first_zero();
 })

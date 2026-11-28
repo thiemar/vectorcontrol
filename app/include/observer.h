@@ -68,10 +68,11 @@ high current those feed the correction back into the error (in simulation
 the loop oscillated at 80 Hz below about 1.5 V of back-EMF).
 
 Timing (one sample per control period T; the PWM period P divides T): the
-current is sampled at the peak of the last PWM period of each control period,
-and a voltage computed after sample k takes effect at the update event that
-ends that PWM period, P / 2 later. So between samples k-1 and k the bridge
-applied v[k-2] for T - P/2 and v[k-1] for P/2; the core passes that mean. e_mean is centred
+current is sampled at the PWM peak that follows each timer update event,
+P / 2 after it, and a voltage computed after sample k takes effect at the
+next update event, T - P / 2 later, for a whole control period. So between
+samples k-1 and k the bridge applied v[k-2] for T - P / 2 and v[k-1] for
+P / 2; the core passes that mean. e_mean is centred
 on the middle of the interval, so it is transformed at theta_k - w T / 2,
 and nothing is left to an implicit delay term (the earlier firmware
 subtracted w T from the angle error, which was only right at no load:

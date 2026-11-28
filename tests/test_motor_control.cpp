@@ -123,10 +123,10 @@ void voltage_mode_gives_the_throttle_voltage()
     r.run(0.5);
     const control_telemetry_t t = r.tel();
     const double v_sp = 0.3 * std::min(14.8, 16.0);
-    CHECK_NEAR(t.v_dq_v[1], v_sp - 0.12 * t.i_ref_a, 0.03);
+    CHECK_NEAR(t.v_dq_v[1], v_sp - 0.12 * double(t.i_ref_a), 0.03);
     CHECK_NEAR(t.i_dq_a[1], t.i_ref_a, 0.1);
     // Real power into the motor, in the firmware's units
-    CHECK_NEAR(t.power_w, 0.8660254 * (t.v_dq_v[0] * t.i_dq_a[0] + t.v_dq_v[1] * t.i_dq_a[1]),
+    CHECK_NEAR(t.power_w, 0.8660254 * double(t.v_dq_v[0] * t.i_dq_a[0] + t.v_dq_v[1] * t.i_dq_a[1]),
                0.01);
     CHECK(t.power_w > 0.0f);
 }
@@ -164,8 +164,8 @@ void braking_reaches_its_limit()
             lowest = std::min(lowest, double(r.tel().i_ref_a));
         }
         // At the limit (it can be short, as the rotor slows quickly)
-        CHECK(lowest < -0.75 * 40.0 * frac);
-        CHECK(lowest > -40.0 * frac - 1e-3);
+        CHECK(lowest < -0.75 * 40.0 * double(frac));
+        CHECK(lowest > -40.0 * double(frac) - 1e-3);
     }
 
     // Derating: the regenerative braking scale limits it further

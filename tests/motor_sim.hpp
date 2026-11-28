@@ -219,9 +219,10 @@ struct DriveSim {
         if (dead_time_s <= 0.0 || !compensate_dead_time) {
             return;
         }
-        const double k = dead_time_s / double(limits.pwm_period_s) * vbus_v;
-        const double ie[3] = {o.i_ab_a[0], -0.5 * o.i_ab_a[0] + 0.8660254037844386 * o.i_ab_a[1],
-                              -0.5 * o.i_ab_a[0] - 0.8660254037844386 * o.i_ab_a[1]};
+        const double k = dead_time_s / double(limits.pwm_period_s) * double(vbus_v);
+        const double ia = double(o.i_ab_a[0]), ib = double(o.i_ab_a[1]);
+        const double ie[3] = {ia, -0.5 * ia + 0.8660254037844386 * ib,
+                              -0.5 * ia - 0.8660254037844386 * ib};
         double dv[3];
         for (int p = 0; p < 3; p++) {
             dv[p] = k * std::max(-1.0, std::min(1.0, ie[p] / compensation_band_a));
@@ -247,7 +248,7 @@ struct DriveSim {
             prev.bridge = DRIVE_BRIDGE_OFF;
         }
 
-        const double tt = limits.t_s, half_p = 0.5 * limits.pwm_period_s;
+        const double tt = double(limits.t_s), half_p = 0.5 * double(limits.pwm_period_s);
         const bool on = out.bridge == DRIVE_BRIDGE_ON;
         const bool was_on = prev.bridge == DRIVE_BRIDGE_ON;
         if (!was_on) {
@@ -256,7 +257,7 @@ struct DriveSim {
             prev.i_ab_a[0] = prev.i_ab_a[1] = 0.0f;
         }
         m.dead_time_v = dead_time_s > 0.0 ?
-                        dead_time_s / double(limits.pwm_period_s) * vbus_v : 0.0;
+                        dead_time_s / double(limits.pwm_period_s) * double(vbus_v) : 0.0;
         double v[2];
         double first = tt - half_p;
         if (on && !was_on) {

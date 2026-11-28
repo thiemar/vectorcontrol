@@ -1,0 +1,182 @@
+/*
+Copyright (C) 2014-2026 Thiemar Pty Ltd
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#pragma once
+
+#include <cstdint>
+#include "motor_control.h"
+#include "configuration.h"
+#include "command.h"
+#include "protection.h"
+
+
+/*
+The supervisor: everything between the DroneCAN node and the control core
+that runs in the main loop. Portable (no hardware access), so the host tests
+run it as the board does; main.cpp feeds it what the node received and what
+the board measured, and carries out what it asks for.
+
+- Throttle: esc.RawCommand to the core's run and throttle (command.h), with
+  the zero stop and the 500 ms timeout.
+- Derating: the motor current limit for temperature, the braking current
+  for the bus voltage (protection.h). Regenerative braking derates from the
+  resting bus voltage, taken while disarmed.
+- Parameters: when the configuration changes, the core gets the new motor
+  and control parameters with their revision; it takes them at the next arm
+  (motor_control.h), so a running motor keeps the ones it started with.
+- Identification: a measurement the core made writes mot_rs and mot_ls,
+  clears mot_ident, and saves the parameters once it is safe to.
+- Kv: the flux linkage the observer settled on, after a second or more of
+  running locked, becomes mot_kv at disarm (applied at the next arm, saved
+  with the next save).
+- Flash: a save or erase (from param.ExecuteOpcode or the identification)
+  waits until the motor is disarmed and the bridge is off, parking a board
+  that cannot coast (review issue 19): erasing a page stalls the
+  flash-resident control interrupt for tens of milliseconds.
+- Gate driver: faults go to the core as an external fault and latch it;
+  warnings only set the node's health to WARNING (review issue 18). Once the
+  core has been in FAULT for its hold time and is disarmed, the supervisor
+  asks the gate driver to clear its latched faults, at most every 100 ms.
+*/
+
+
+/* Gate driver status, polled by main.cpp each millisecond (board hooks) */
+struct gate_status_t {
+    uint32_t fault;          /* latched fault code, 0 if none */
+    uint32_t warning;        /* warning code, 0 if none */
+};
+
+
+enum supervisor_flash_t : uint8_t {
+    SUPERVISOR_FLASH_NONE = 0,
+    SUPERVISOR_FLASH_SAVE,
+    SUPERVISOR_FLASH_ERASE   /* every parameter to its default, then save */
+};
+
+
+enum supervisor_reply_t : uint8_t {
+    SUPERVISOR_REPLY_NONE = 0,   /* the node's request is still pending */
+    SUPERVISOR_REPLY_OK,
+    SUPERVISOR_REPLY_REFUSED     /* the motor is running */
+};
+
+
+struct supervisor_input_t {
+    uint32_t now_ms;
+    bool throttle_received;      /* a RawCommand value for this ESC */
+    int16_t throttle_raw;
+    bool beep_received;
+    float beep_frequency_hz;
+    float beep_duration_s;
+    bool enumeration_active;     /* track the rotor while disarmed */
+    enum supervisor_flash_t flash_request;  /* the node's pending opcode */
+    float temperature_degc;
+    struct gate_status_t gate;
+};
+
+
+struct supervisor_output_t {
+    bool erase_params;           /* reset the parameters to their defaults */
+    bool write_params;           /* then write them: the bridge is off now */
+    enum supervisor_reply_t flash_reply;  /* answer for the node's request */
+    bool clear_gate_faults;      /* ask the gate driver to clear its latch */
+};
+
+
+/* Warning codes of the supervisor's own (gate driver warnings are the board's) */
+#define SUPERVISOR_WARNING_DERATED 0x7001u   /* temperature derating in force */
+
+
+/* The ESC's state, for the node's status messages */
+struct esc_state_t {
+    enum control_state_t state;
+    bool armed;                  /* running, or about to */
+    uint32_t fault;              /* 0 if none */
+    uint32_t warning;            /* 0 if none */
+    float i_dq_a[2];
+    float v_dq_v[2];
+    float current_setpoint_a;
+    float angle_rad;
+    float angular_velocity_rad_per_s;     /* electrical, + the way a + throttle turns */
+    float enumeration_velocity_rad_per_s; /* low-passed, against ctl_dir as it is now */
+    float power_w;               /* real power into the motor: negative regenerates */
+    float vbus_v;
+    float temperature_degc;
+};
+
+
+/* Running locked for at least this long gives a flux linkage worth keeping */
+#define SUPERVISOR_KV_LEARN_S 1.0f
+/* Longest wait for the bridge to park for a flash write */
+#define SUPERVISOR_PARK_TIMEOUT_MS 200u
+/* Gate driver fault clear attempts, at most this often */
+#define SUPERVISOR_GATE_CLEAR_MS 100u
+
+
+class Supervisor {
+public:
+    void init(Configuration& configuration, MotorControl& core,
+              const struct control_limits_t& limits,
+              const struct protection_limits_t& protection, uint32_t now_ms);
+
+    /* Every main loop iteration */
+    struct supervisor_output_t update(const struct supervisor_input_t& in);
+
+    const struct esc_state_t& esc_state(void) const { return esc_; }
+    const struct control_telemetry_t& telemetry(void) const { return tel_; }
+    /* The command last given to the core */
+    const struct control_command_t& command(void) const { return cmd_; }
+
+private:
+    void update_params_(void);
+    void take_measurements_(void);
+    void update_esc_state_(const struct supervisor_input_t& in);
+
+    Configuration* configuration_;
+    MotorControl* core_;
+    struct control_limits_t limits_;
+    struct protection_limits_t protection_;
+
+    ThrottleCommand throttle_;
+    struct control_command_t cmd_;
+    struct control_telemetry_t tel_;
+    struct esc_state_t esc_;
+
+    uint32_t params_revision_;       /* last given to the core */
+    uint32_t identify_count_;        /* measurements taken from the core */
+    bool was_armed_;
+    bool phi_valid_;
+    float phi_v_s_per_rad_;          /* while running locked */
+    uint32_t phi_locked_steps_;
+
+    float regen_start_v_;
+    uint32_t last_tick_ms_;
+
+    bool auto_save_;                 /* identification results to save */
+    bool flash_waiting_;
+    uint32_t flash_wait_start_ms_;
+    uint32_t park_steps_;            /* the core's step count when parking began */
+
+    uint32_t gate_fault_;            /* latched */
+    uint32_t gate_fault_ms_;
+    uint32_t last_clear_ms_;
+};

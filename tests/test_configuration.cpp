@@ -159,6 +159,73 @@ void out_of_range_stored_value_gives_its_default()
     CHECK(configuration.get_param_value_by_index(PARAM_UAVCAN_ESC_INDEX) == 5.0f);
 }
 
+// Online updates: every change bumps the revision the supervisor hands the core with the values
+// (taken at the next arm); a write of the same value does not
+void changes_bump_the_revision()
+{
+    erase_param_storage();
+    Configuration configuration;
+    const uint32_t r0 = configuration.revision();
+    CHECK(configuration.set_param_value_by_name("mot_i_max", 30.0f));
+    CHECK(configuration.revision() == r0 + 1u);
+    CHECK(configuration.set_param_value_by_name("mot_i_max", 30.0f));
+    CHECK(configuration.revision() == r0 + 1u);
+    CHECK(!configuration.set_param_value_by_name("mot_i_max", 100.0f));
+    CHECK(configuration.revision() == r0 + 1u);
+    configuration.reset_params();
+    CHECK(configuration.revision() == r0 + 2u);
+    // Saving changes nothing the core uses
+    configuration.write_params();
+    CHECK(configuration.revision() == r0 + 2u);
+}
+
+void integers_are_whole_numbers()
+{
+    erase_param_storage();
+    Configuration configuration;
+    CHECK(configuration.set_param_value_by_name("mot_num_poles", 13.6f));
+    CHECK(configuration.get_param_value_by_index(PARAM_MOTOR_NUM_POLES) == 14.0f);
+    CHECK(configuration.set_param_value_by_name("esc_index", 2.4f));
+    CHECK(configuration.get_param_value_by_index(PARAM_UAVCAN_ESC_INDEX) == 2.0f);
+}
+
+void control_params_follow_the_values()
+{
+    erase_param_storage();
+    Configuration configuration;
+    control_params_t p{};
+    configuration.read_control_params(p);
+    // Defaults: identify at the first arm, normal direction
+    CHECK(p.identify);
+    CHECK(!p.reverse);
+    CHECK(p.num_poles == 14u);
+    CHECK(configuration.set_param_value_by_name("ctl_dir", 1.0f));
+    CHECK(configuration.set_param_value_by_name("mot_ident", 0.0f));
+    CHECK(configuration.set_param_value_by_name("mot_rs", 0.05f));
+    CHECK(configuration.set_param_value_by_name("mot_ls", 2e-5f));
+    CHECK(configuration.set_param_value_by_name("mot_kv", 920.0f));
+    CHECK(configuration.set_param_value_by_name("ctl_braking", 0.5f));
+    configuration.read_control_params(p);
+    CHECK(p.reverse);
+    CHECK(!p.identify);
+    CHECK(p.rs_r == 0.05f);
+    CHECK(p.ls_h == 2e-5f);
+    CHECK(p.kv_rpm_per_v == 920.0f);
+    CHECK(p.braking_frac == 0.5f);
+    CHECK(p.max_current_a == configuration.get_param_value_by_index(PARAM_MOTOR_I_MAX));
+}
+
+void block_without_mot_ident_identifies_at_the_first_arm()
+{
+    // Firmware before mot_ident stored 15 values; the 16th slot is erased flash (NaN)
+    StoredBlock block = valid_block();
+    std::memset(&block.values[PARAM_MOTOR_IDENTIFY], 0xFF, sizeof(float));
+    seal(block);
+    store(block);
+    Configuration configuration;
+    CHECK(configuration.get_param_value_by_index(PARAM_MOTOR_IDENTIFY) == 1.0f);
+}
+
 }  // namespace
 
 TEST_MAIN({
@@ -168,4 +235,8 @@ TEST_MAIN({
     block_from_earlier_firmware_loads();
     bad_crc_or_version_gives_defaults();
     out_of_range_stored_value_gives_its_default();
+    changes_bump_the_revision();
+    integers_are_whole_numbers();
+    control_params_follow_the_values();
+    block_without_mot_ident_identifies_at_the_first_arm();
 })

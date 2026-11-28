@@ -38,8 +38,9 @@ BOARD_TEMP_DERATE_FLOOR       fraction of the current limit left at and above
                               BOARD_TEMP_DERATE_END_DEGC
 
 Boards without hardware overcurrent protection (S2740VC) also define
-BOARD_PHASE_CURRENT_TRIP_A: any phase current sample above it switches the
-bridge off in the ADC interrupt and latches a fault.
+BOARD_PHASE_CURRENT_TRIP_A: the chip drive checks every phase current sample
+against it and switches the bridge off at once (CONTROL_FAULT_PHASE_OVERCURRENT,
+motor_control.h).
 */
 struct protection_limits_t {
     float vbus_trip_v;
@@ -57,11 +58,6 @@ struct protection_limits_t {
     BOARD_TEMP_DERATE_END_DEGC, \
     BOARD_TEMP_DERATE_FLOOR \
 }
-
-
-/* Fault detail codes reported in NodeStatus vendor_specific_status_code */
-#define PROTECTION_FAULT_PHASE_OVERCURRENT 0x5001u
-#define PROTECTION_FAULT_VBUS_OVERVOLTAGE 0x5002u
 
 
 /*

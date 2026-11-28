@@ -1,72 +1,146 @@
-// Space vector modulation (svm.h). Pins down the voltage units the whole firmware uses (review
-// item 15): an alpha-beta input of v / Vbus in Q15 gives a phase voltage amplitude of
-// v / sqrt(3), so firmware voltages (and R, L and phi) are line-to-line amplitudes.
+// The modulator (svm.h): min-max space-vector modulation in the firmware's voltage units (a
+// line-to-line amplitude, so |v| = Vbus is the edge of linear modulation), the per-phase
+// dead-time correction (review issue 14) and the three-shunt current reconstruction.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
 #include "check.hpp"
-#include "fixed.h"
 #include "svm.h"
 
 namespace {
 
-// S2740VC: 72 MHz / 62.5 kHz, centre-aligned, ARR = half period - 1
-const uint16_t kPeriod = 1152u;
-const double kHalf = kPeriod / 2.0;
+// S2740VC: 72 MHz, 62.5 kHz centre-aligned, ARR = 576
+const modulator_config_t kConfig = {576.0f, 0.0f, 2.0f};
 
-struct PhaseVoltages {
-    double a, b, c;  // relative to the star point, per unit of Vbus
-    uint8_t sector;
+struct Duties {
+    double d[3];
+    modulator_output_t out;
 };
 
-PhaseVoltages modulate(double alpha_frac, double beta_frac)
+Duties modulate(const modulator_config_t& config, double v_alpha, double v_beta, double vbus,
+                double i_alpha = 0.0, double i_beta = 0.0)
 {
-    uint16_t oc[3];
-    const auto q15 = [](double x) { return int16_t(std::lround(x * 32768.0)); };
-    PhaseVoltages p{};
-    p.sector = svm_duty_cycle_from_v_alpha_beta(oc, q15(alpha_frac), q15(beta_frac), kPeriod);
-    // Centre-aligned PWM mode 1: the high side is on while the counter is below CCR, so the
-    // duty is CCR / ARR. Only the differences between phases reach the motor.
-    double d[3];
-    for (int k = 0; k < 3; k++) {
-        CHECK(oc[k] <= kHalf);
-        d[k] = double(oc[k]) / kHalf;
+    const float v[2] = {float(v_alpha), float(v_beta)};
+    const float i[2] = {float(i_alpha), float(i_beta)};
+    Duties r{};
+    modulator_update(config, v, i, float(1.0 / vbus), r.out);
+    for (int p = 0; p < 3; p++) {
+        CHECK(r.out.ticks[p] <= uint16_t(config.full_ticks));
+        r.d[p] = double(r.out.ticks[p]) / double(config.full_ticks);
     }
-    const double mean = (d[0] + d[1] + d[2]) / 3.0;
-    p.a = d[0] - mean;
-    p.b = d[1] - mean;
-    p.c = d[2] - mean;
-    return p;
+    return r;
+}
+
+// Line-to-line voltages from the duties, in volts
+void line_voltages(const Duties& r, double vbus, double out[3])
+{
+    out[0] = (r.d[0] - r.d[1]) * vbus;
+    out[1] = (r.d[1] - r.d[2]) * vbus;
+    out[2] = (r.d[2] - r.d[0]) * vbus;
 }
 
 void zero_vector_is_fifty_percent_on_every_phase()
 {
-    uint16_t oc[3];
-    svm_duty_cycle_from_v_alpha_beta(oc, 0, 0, kPeriod);
-    CHECK(oc[0] == kPeriod / 4u && oc[1] == kPeriod / 4u && oc[2] == kPeriod / 4u);
+    const Duties r = modulate(kConfig, 0.0, 0.0, 16.0);
+    CHECK(r.out.ticks[0] == 288u && r.out.ticks[1] == 288u && r.out.ticks[2] == 288u);
+    CHECK(r.out.max_phase != r.out.mid_phase);
+    CHECK(r.out.max_phase < 3u && r.out.mid_phase < 3u);
 }
 
-void output_follows_the_input_vector_at_one_over_sqrt3()
+void line_voltage_amplitude_is_the_input_magnitude()
 {
-    const double m = 0.8;
+    // Firmware voltages are line-to-line amplitudes: v_ab = (V, 0) gives a line-to-line
+    // amplitude of V, and the vector's angle is the phase-A voltage's
+    const double vbus = 16.0, v = 12.0;
     for (int k = 0; k < 72; k++) {
         const double theta = 2.0 * M_PI * k / 72.0 + 0.01;
-        PhaseVoltages p = modulate(m * std::cos(theta), m * std::sin(theta));
-        // Amplitude-invariant Clarke transform of the phase voltages
-        const double alpha = (2.0 / 3.0) * (p.a - 0.5 * (p.b + p.c));
-        const double beta = (p.b - p.c) / std::sqrt(3.0);
-        CHECK_NEAR(std::hypot(alpha, beta), m / std::sqrt(3.0), 0.01);
-        CHECK_NEAR(std::remainder(std::atan2(beta, alpha) - theta, 2.0 * M_PI), 0.0, 0.01);
-        CHECK(p.sector >= 1u && p.sector <= 6u);
+        const Duties r = modulate(kConfig, v * std::cos(theta), v * std::sin(theta), vbus);
+        double vl[3];
+        line_voltages(r, vbus, vl);
+        // Each line voltage has amplitude V and leads its first phase by 30 degrees (to within
+        // a tick of each duty)
+        CHECK_NEAR(vl[0], v * std::cos(theta + M_PI / 6.0), 0.06);
+        CHECK_NEAR(vl[1], v * std::cos(theta + M_PI / 6.0 - 2.0 * M_PI / 3.0), 0.06);
+        CHECK_NEAR(vl[2], v * std::cos(theta + M_PI / 6.0 + 2.0 * M_PI / 3.0), 0.06);
     }
 }
 
-void full_scale_stays_within_the_period()
+void linear_up_to_the_bus_voltage_and_centred()
 {
-    // |input| = 1.0 is the largest circle the hexagon holds; nothing may leave [0, ARR]
+    // |v| = Vbus is the largest circle the hexagon holds: nothing is clamped, and min-max
+    // injection centres the duties (max + min = 1)
+    const double vbus = 12.0;
     for (int k = 0; k < 360; k++) {
         const double theta = 2.0 * M_PI * k / 360.0;
-        modulate(0.999 * std::cos(theta), 0.999 * std::sin(theta));
+        const Duties r = modulate(kConfig, 0.999 * vbus * std::cos(theta),
+                                  0.999 * vbus * std::sin(theta), vbus);
+        const double hi = std::max(r.d[0], std::max(r.d[1], r.d[2]));
+        const double lo = std::min(r.d[0], std::min(r.d[1], r.d[2]));
+        CHECK(hi < 1.0 + 1e-9 && lo > -1e-9);
+        CHECK_NEAR(hi + lo, 1.0, 2.0 / 576.0);
+        CHECK(r.d[r.out.max_phase] == hi);
+        const uint8_t lo_phase = uint8_t(3u - r.out.max_phase - r.out.mid_phase);
+        CHECK(r.d[lo_phase] == lo);
+        double vl[3];
+        line_voltages(r, vbus, vl);
+        CHECK_NEAR(std::max(std::fabs(vl[0]), std::max(std::fabs(vl[1]), std::fabs(vl[2]))),
+                   0.999 * vbus * std::max({std::fabs(std::cos(theta + M_PI / 6.0)),
+                                            std::fabs(std::cos(theta - M_PI / 2.0)),
+                                            std::fabs(std::cos(theta + 5.0 * M_PI / 6.0))}),
+                   0.05);
+    }
+}
+
+void beyond_the_bus_voltage_clamps_to_the_rails()
+{
+    const Duties r = modulate(kConfig, 30.0, 0.0, 12.0);
+    CHECK(r.out.ticks[r.out.max_phase] == 576u);
+    const uint8_t lo_phase = uint8_t(3u - r.out.max_phase - r.out.mid_phase);
+    CHECK(r.out.ticks[lo_phase] == 0u);
+    CHECK(r.out.max_phase == 0u);
+}
+
+void dead_time_correction_follows_each_phase_current()
+{
+    // 2 % of the period per phase, ramping over 0.5 A
+    const modulator_config_t config = {576.0f, 0.02f, 2.0f};
+    const double vbus = 16.0, v = 4.0;
+    for (int k = 0; k < 24; k++) {
+        const double theta = 2.0 * M_PI * k / 24.0 + 0.1;
+        const double i = 10.0;
+        const double ia = i * std::cos(theta - 0.3), ib = i * std::sin(theta - 0.3);
+        const Duties plain = modulate(kConfig, v * std::cos(theta), v * std::sin(theta), vbus);
+        const Duties comp = modulate(config, v * std::cos(theta), v * std::sin(theta), vbus,
+                                     ia, ib);
+        const double ip[3] = {ia, -0.5 * ia + 0.8660254 * ib, -0.5 * ia - 0.8660254 * ib};
+        for (int p = 0; p < 3; p++) {
+            // A phase sourcing current loses the dead time from its duty: it gets it back
+            const double want = 0.02 * std::max(-1.0, std::min(1.0, ip[p] / 0.5));
+            CHECK_NEAR(comp.d[p] - plain.d[p], want, 1.5 / 576.0);
+        }
+    }
+    // Within the band the correction ramps through zero
+    const Duties small = modulate(config, 0.0, 0.0, vbus, 0.1, 0.0);
+    CHECK_NEAR(small.d[0] - 0.5, 0.02 * 0.2, 1.0 / 576.0);
+}
+
+void currents_rebuild_the_skipped_phase()
+{
+    for (int k = 0; k < 12; k++) {
+        const double theta = 2.0 * M_PI * k / 12.0 + 0.2, amp = 7.0;
+        const float i[3] = {float(amp * std::cos(theta)),
+                            float(amp * std::cos(theta - 2.0 * M_PI / 3.0)),
+                            float(amp * std::cos(theta + 2.0 * M_PI / 3.0))};
+        for (uint8_t skip = 0; skip < 3u; skip++) {
+            float ab[2];
+            float corrupted[3] = {i[0], i[1], i[2]};
+            corrupted[skip] += 50.0f;  // the reading of the skipped phase is not used
+            modulator_currents(ab, corrupted, skip);
+            // Amplitude invariant: the phase amplitude
+            CHECK_NEAR(ab[0], amp * std::cos(theta), 1e-4);
+            CHECK_NEAR(ab[1], amp * std::sin(theta), 1e-4);
+        }
     }
 }
 
@@ -74,6 +148,9 @@ void full_scale_stays_within_the_period()
 
 TEST_MAIN({
     zero_vector_is_fifty_percent_on_every_phase();
-    output_follows_the_input_vector_at_one_over_sqrt3();
-    full_scale_stays_within_the_period();
+    line_voltage_amplitude_is_the_input_magnitude();
+    linear_up_to_the_bus_voltage_and_centred();
+    beyond_the_bus_voltage_clamps_to_the_rails();
+    dead_time_correction_follows_each_phase_current();
+    currents_rebuild_the_skipped_phase();
 })

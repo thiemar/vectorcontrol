@@ -1,14 +1,10 @@
-// Host definitions of the few HAL symbols the portable code uses.
+// Host stand-ins for the firmware's parameter flash and assertion handler.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #include "configuration.h"
-#include "hal.h"
 #include "host_support.h"
-
-// S2740VC: 62.5 kHz PWM, one control step every two PWM periods.
-extern const float hal_control_t_s = 32e-6f;
 
 void __esc_assert_func(const char* file, int line, const char* func, const char* failedexpr)
 {
