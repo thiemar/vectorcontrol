@@ -20,6 +20,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
+#include <cstdint>
+#include <cstring>
 #include <algorithm>
 #include "protection.h"
 
@@ -52,13 +54,31 @@ float protection_braking_scale(float vbus_v, float regen_start_v) {
 }
 
 
+/*
+Bit test, because the firmware is built with -ffast-math, which lets the
+compiler drop x != x and std::isnan.
+*/
+static bool protection_is_nan_(float x) {
+    uint32_t bits;
+
+    std::memcpy(&bits, &x, sizeof(bits));
+    return (bits & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+
 float protection_temperature_scale(
     float temp_degc,
     const struct protection_limits_t& limits
 ) {
     float frac;
 
-    if (temp_degc <= limits.temp_derate_start_degc) {
+    /*
+    A reading that is not a number is no measurement: keep the full limits,
+    as without temperature derating, rather than pass a NaN to the current
+    limits.
+    */
+    if (protection_is_nan_(temp_degc) ||
+            temp_degc <= limits.temp_derate_start_degc) {
         return 1.0f;
     }
     if (temp_degc >= limits.temp_derate_end_degc) {

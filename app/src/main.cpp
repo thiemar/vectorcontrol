@@ -149,6 +149,16 @@ void identification_cb(
 ) {
     float r, l;
 
+    /*
+    Absolute bus overvoltage, as in control_step: identification drives the
+    bridge, so it must not start or carry on above the trip voltage.
+    */
+    if (!g_controller_state.fault &&
+            vbus_v > g_protection_limits.vbus_trip_v) {
+        g_controller_state.fault_detail = PROTECTION_FAULT_VBUS_OVERVOLTAGE;
+        g_controller_state.fault = true;
+    }
+
     /* Handle stop condition -- set Vd, Vq to zero. */
     if (g_controller_state.fault || hal_get_fault()) {
         g_controller_state.fault = true;

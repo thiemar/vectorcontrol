@@ -537,14 +537,21 @@ Protection limits (see app/include/protection.h). Placeholders until the
 board's ratings are confirmed: the bus trip sits below the 55 V the Vbus
 divider can measure and the DRV8302's 60 V maximum, and the regenerative
 braking limit starts at the bus voltage at boot as before. Overcurrent is
-the DRV8302's VDS protection (OC_ADJ). Temperatures are the MCU's internal
-sensor.
+the DRV8302's VDS protection (OC_ADJ).
+
+Temperature derating is off (a floor of 1), because this board's temperature
+reading is not a temperature yet: TEMP_SENS (PC0, ADC123_IN10) is an external
+sensor, converted with the STM32F3 internal sensor's calibration addresses,
+which the F446 does not have; and hal_adc_periodic_() only reads ADC3 while no
+conversion is complete, so the value stays at its first sample. Set a real
+derating once the sampling and the sensor's conversion are fixed and checked
+on hardware.
 */
 #define BOARD_VBUS_TRIP_V 50.0f
 #define BOARD_VBUS_REGEN_MAX_V 50.0f
 #define BOARD_TEMP_DERATE_START_DEGC 90.0f
 #define BOARD_TEMP_DERATE_END_DEGC 110.0f
-#define BOARD_TEMP_DERATE_FLOOR 0.25f
+#define BOARD_TEMP_DERATE_FLOOR 1.0f
 
 /************************************************************************************
  * Public Data

@@ -112,7 +112,8 @@ float protection_braking_scale(float vbus_v, float regen_start_v);
 
 /*
 Fraction of the motor current limit allowed at this temperature: 1 up to the
-derate start, falling linearly to the floor at the derate end.
+derate start, falling linearly to the floor at the derate end. A NaN reading
+gives 1, and a floor of 1 turns the derating off.
 */
 float protection_temperature_scale(
     float temp_degc,

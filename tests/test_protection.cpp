@@ -1,5 +1,8 @@
 // Review issue 4: bus voltage, regeneration and temperature limits, and the per-sample phase
 // overcurrent check used by the S2740VC ADC interrupt.
+#include <initializer_list>
+#include <limits>
+
 #include "check.hpp"
 #include "protection.h"
 
@@ -36,6 +39,21 @@ void temperature_derates_linearly_to_the_floor()
     CHECK_NEAR(protection_temperature_scale(150.0f, kLimits), 0.25f, 1e-6);
 }
 
+void temperature_nan_or_unit_floor_keeps_the_full_limit()
+{
+    // A NaN reading is no measurement: the limits stay whole instead of becoming NaN
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    CHECK_NEAR(protection_temperature_scale(nan, kLimits), 1.0f, 1e-6);
+
+    // A floor of 1 (PX4ESC 1.6, whose reading is not a temperature) never derates
+    protection_limits_t off = kLimits;
+    off.temp_derate_floor = 1.0f;
+    for (float t : {25.0f, 100.0f, 110.0f, 1000.0f, std::numeric_limits<float>::infinity(),
+                    -std::numeric_limits<float>::infinity(), nan}) {
+        CHECK_NEAR(protection_temperature_scale(t, off), 1.0f, 1e-6);
+    }
+}
+
 void phase_overcurrent_checks_all_three_phases()
 {
     const float trip = 70.0f;
@@ -60,5 +78,6 @@ TEST_MAIN({
     regen_start_is_capped_by_the_board_rating();
     braking_derates_to_zero_ten_percent_above_start();
     temperature_derates_linearly_to_the_floor();
+    temperature_nan_or_unit_floor_keeps_the_full_limit();
     phase_overcurrent_checks_all_three_phases();
 })
