@@ -6,7 +6,7 @@
 #include <cmath>
 #include <cstdint>
 
-#include "motor_control.h"
+#include "motor_control_step.h"
 #include "protection.h"
 
 namespace vectorcontrol::test {

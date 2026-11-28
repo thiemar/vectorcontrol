@@ -30,8 +30,9 @@ SOFTWARE.
 Values passed between the control interrupt and the main loop. There is one
 core, so a compiler barrier is all the ordering needed: the interrupt runs
 to completion before the main loop resumes, and the main loop cannot run
-while the interrupt does. Nothing here waits: a reader that finds a copy
-torn says so, and keeps what it had.
+while the interrupt does. Nothing here waits: the interrupt reads the
+command where it is (Mailbox), and the main loop's copy of the telemetry
+(WordPublisher) says so when a publish tore it.
 */
 namespace seqlock_detail {
 
@@ -43,50 +44,39 @@ static inline void barrier(void) {
 
 
 /*
-Main loop to interrupt (commands, parameters), one writer. The writer makes
-the sequence number odd while it copies the value and even again afterwards;
-the interrupt's try_read() refuses a copy that saw an odd number, or a
-number that changed, and the interrupt keeps its previous value. It cannot
-wait: the main loop cannot finish the write until the interrupt returns.
-The copies are plain struct copies: in the interrupt's code (-O2) a few
-load and store multiples, in the main loop's (-Os) calls to memcpy, which
-goes a word at a time (app/src/memory.c; the NuttX layer's went a byte at a
-time).
+Main loop to interrupt (the command), one writer, a value the interrupt
+reads where it is: the writer fills the buffer that is not the front and
+makes it the front with one store, so it never writes the one the interrupt
+reads, and the interrupt neither copies nor retries. The interrupt must take
+the front afresh each time it runs (front()): by its next run the main loop
+may be writing the buffer it read last time.
 */
 template <typename T>
-class Seqlock {
+class Mailbox {
 public:
+    /* Main loop */
     void write(const T& value) {
-        const uint32_t seq = seq_;
-        seq_ = seq + 1u;
+        const uint32_t back = front_ ^ 1u;
+        buffers_[back] = value;
         seqlock_detail::barrier();
-        data_ = value;
-        seqlock_detail::barrier();
-        seq_ = seq + 2u;
+        front_ = back;
+        sequence_ = sequence_ + 1u;
     }
 
-    /* False, and `out` unchanged, if the copy would be torn */
-    bool try_read(T& out) const {
-        const uint32_t seq = seq_;
+    /* Interrupt: the latest value, until the interrupt returns */
+    const T& front(void) const {
+        const uint32_t front = front_;
         seqlock_detail::barrier();
-        if (seq & 1u) {
-            return false;
-        }
-        const T copy = data_;
-        seqlock_detail::barrier();
-        if (seq_ != seq) {
-            return false;
-        }
-        out = copy;
-        return true;
+        return buffers_[front];
     }
 
-    /* Even; changes on every write */
-    uint32_t sequence(void) const { return seq_ & ~1u; }
+    /* Changes on every write */
+    uint32_t sequence(void) const { return sequence_; }
 
 private:
-    volatile uint32_t seq_ = 0u;
-    T data_{};
+    volatile uint32_t front_ = 0u;
+    volatile uint32_t sequence_ = 0u;
+    T buffers_[2]{};
 };
 
 
@@ -107,7 +97,10 @@ class WordPublisher {
 public:
     static constexpr uint32_t kWords = sizeof(T) / 4u;
 
-    /* Interrupt: word k of the next value */
+    /*
+    Interrupt: word k of the next value; k = kWords is a scratch word, so a
+    step with no word to put can put one anyway and cost the same
+    */
     void put(uint32_t k, uint32_t word) {
         back_[k] = word;
     }
@@ -139,5 +132,5 @@ public:
 private:
     volatile uint32_t seq_ = 0u;
     volatile uint32_t* back_ = buffers_[1];
-    volatile uint32_t buffers_[2][kWords] = {};
+    volatile uint32_t buffers_[2][kWords + 1u] = {};
 };

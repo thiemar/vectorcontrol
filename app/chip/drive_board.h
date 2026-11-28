@@ -23,6 +23,7 @@ SOFTWARE.
 #pragma once
 
 #include <cstdint>
+#include "branch.h"
 #include "motor_control.h"
 #include "power_stage.h"
 #include "svm.h"
@@ -109,16 +110,16 @@ static inline bool drive_bridge_apply(struct drive_bridge_state_t& s,
                                       uint32_t wake_steps, Outputs outputs) {
     bool on = false;
 
-    if (request == DRIVE_BRIDGE_ON) {
-        if (!s.gate_on) {
+    if (LIKELY(request == DRIVE_BRIDGE_ON)) {
+        if (UNLIKELY(!s.gate_on)) {
             board_gate_enable(true);
             s.gate_on = true;
             s.wake = wake_steps;
             s.wakes++;
-        } else if (s.wake) {
+        } else if (UNLIKELY(s.wake != 0u)) {
             s.wake--;
         }
-        if (!s.outputs_on) {
+        if (UNLIKELY(!s.outputs_on)) {
             outputs(true);
             s.outputs_on = true;
         }

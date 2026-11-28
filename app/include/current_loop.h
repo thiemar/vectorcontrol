@@ -54,10 +54,13 @@ voltage limit is reached, so i_d stays near zero.
 
 The audio tone (beeps) is added after the integrator update, so the loop
 does not try to cancel it (it used to be integrated).
+
+As with the observer, the constants stay in the core's parameter bank and are
+read through a pointer.
 */
 class CurrentController {
 public:
-    void configure(const struct current_loop_config_t& config) {
+    void configure(const struct current_loop_config_t* config) {
         config_ = config;
     }
 
@@ -65,10 +68,11 @@ public:
         integral_[0] = integral_[1] = 0.0f;
     }
 
-    inline void update(float out_v_dq[2], const float i_dq[2], float id_ref,
-                       float iq_ref, float omega, float phi, float vbus,
-                       float audio_v) {
-        const struct current_loop_config_t& c = config_;
+    inline void __attribute__((always_inline)) update(
+            float out_v_dq[2], const float i_dq[2], float id_ref,
+            float iq_ref, float omega, float phi, float vbus,
+            float audio_v) {
+        const struct current_loop_config_t& c = *config_;
         float ed, eq, ccd, ccq, vd, vq, v_max, vq_max;
 
         ed = id_ref - i_dq[0];
@@ -94,6 +98,6 @@ public:
     }
 
 private:
-    struct current_loop_config_t config_{};
+    const struct current_loop_config_t* config_ = nullptr;
     float integral_[2] = {0.0f, 0.0f};
 };

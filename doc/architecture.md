@@ -10,7 +10,7 @@ flash or the gate driver's SPI runs in the main loop. They share state only thro
 
 | Layer | Files | Hardware access |
 | --- | --- | --- |
-| Control core | `app/include/motor_control.h`, `app/src/motor_control.cpp`, with `observer.h` (rotor angle and speed), `current_loop.h` (d-q current controller), `identifier.h`/`identifier.cpp` (R and L), `svm.h` (modulator), `park.h`, `fixed.h` | none |
+| Control core | `app/include/motor_control.h`, `app/include/motor_control_step.h` (the control step, inline), `app/src/motor_control.cpp` (the rare paths and the main loop's), with `observer.h` (rotor angle and speed), `current_loop.h` (d-q current controller), `identifier.h`/`identifier.cpp` (R and L), `svm.h` (modulator), `park.h`, `fixed.h` | none |
 | Supervisor | `supervisor.h`/`supervisor.cpp`, with `command.h` (throttle), `protection.h` (limits and derating), `configuration.h` (parameters) | none |
 | DroneCAN node | `node.h`/`node.cpp`, `app/dronecan/` (generated) | none |
 | Gate driver policy | `drv8305.h`/`drv8305.cpp`: the DRV8305's registers and `Drv8305Gate` (configure, poll, clear) over a read/write function pair | none |
@@ -48,7 +48,38 @@ Each interrupt:
    time: runs `MotorControl::step`, applies its bridge request, runs the modulator with the
    per-phase dead-time correction, and writes the duties and the next sample point;
 4. checks for an overrun (the update flag set again: the duties load a period late);
-5. runs `MotorControl::finish`.
+5. runs `MotorControl::finish`, then works out the modulator's 1 / Vbus for the next step.
+
+`step` and `finish` are inline (`motor_control_step.h`, which the chip drive includes), so the
+whole control step compiles into the interrupt handler: no calls, and nothing passed through
+memory between its parts that the compiler can keep in registers. The members the step uses
+come first in `MotorControl`, within reach of a single load from its address.
+
+### Constant time
+
+The interrupt takes about the same time whatever the motor is doing, so the CPU left to the main
+loop does not depend on the state:
+
+- Every step runs the same pipeline: the current loop (`step`), then the observer update, the
+  lock test, the outer loop's current for RUN and the braking current for STOP, and one word of
+  telemetry (`finish`). Where a state has nothing to feed it, the inputs are zero rather than
+  the work skipped: with the bridge off the current loop and the observer run on zero current
+  and voltage and hold still. PROBE, IDENTIFY and BEEP put their own output in place of the
+  current loop's, which costs no more.
+- What each state does is a row of one table (`kModes`: bridge, whether its samples feed the
+  observer, forced angle, phi adaptation, beeps), not a chain of tests.
+- The choices inside the pipeline are selects, not branches: the observer's direction, forced
+  step, speed limit and phi adaptation; the beep (a square wave on the bits of a float, zero
+  between beeps); the outer loop's limits. The observer's angle is a 32-bit fraction of a turn,
+  so it wraps by itself and turns into the sine's argument in one instruction.
+- A change of state is a few assignments; the rare work (the end of a probe, an identification
+  test, a reversal, taking new parameters, the end of a telemetry period) is in functions kept
+  out of line, called only when it happens.
+- New parameters are derived (with their divisions) in the main loop into the bank the core is
+  not using; the core takes them by switching a pointer.
+- Telemetry is one word per step: the currents, voltages and power are summed every step and
+  the main loop divides the sums by their count, so nothing in the interrupt waits for, or is
+  sized by, a whole telemetry record.
 
 ### The deadline path
 
@@ -67,27 +98,44 @@ step is split:
 
 The only difference from updating the observer first is that the output leaves out this
 sample's angle correction, a small fraction of the angle error. The outer loop reads the same
-observer state either way. A fault the drive reports, or a bus overvoltage, is acted on in the
-same step; a stall or a command change is acted on from the next one.
+observer state either way. A fault the drive reports, a bus overvoltage or an external fault in
+the command is acted on in the same step; a stall or any other command change is acted on from
+the next one.
 
-Measured instruction counts per control step while running (QEMU, MPS2-AN386 Cortex-M4F,
-`-icount shift=0`, the firmware's compiler flags, a simulated motor at about 3200 rad/s, means
-over about 37,000 steps):
+Measured per control step (QEMU, MPS2-AN386 Cortex-M4F, the firmware's compiler flags, a
+simulated motor with current noise, taken through probe, TRACK, RUN to about 3000 rad/s, STOP,
+an overvoltage FAULT and back to OFF). Instructions are counted in the guest:
 
-| Board | Before (whole interrupt) | Now, to the duties | Now, whole interrupt |
-| --- | --- | --- | --- |
-| S2740VC (62.5 kHz PWM, a step every 2 periods) | 652 | about 470 | 953, and 45 at the sample between steps |
-| JC-ESC, miniquad (31.25 kHz, a step every period) | 653 | about 485 | 969 |
-| PX4ESC (F446, 180 MHz, 22.5 kHz) | | about 460 | 934 |
+| Board | OFF | TRACK | PROBE (longest) | RUN | STOP | FAULT |
+| --- | --- | --- | --- | --- | --- | --- |
+| S2740VC | 695 | 794 | 730 (916) | 791 | 781 | 679 |
+| JC-ESC | 758 | 821 | 759 (966) | 809 | 800 | 672 |
+| miniquad | 689 | 813 | 729 (937) | 810 | 800 | 670 |
+| PX4ESC | 672 | 798 | 716 (926) | 795 | 786 | 654 |
 
-The whole interrupt does more than before (per-phase dead time, decoupling and back-EMF
-feed-forward, the stationary-frame back-EMF model, the overcurrent trip on every board that
-needs it, telemetry through a seqlock), but the part the deadline depends on is about a quarter
-shorter than the earlier whole interrupt. Instructions are not cycles: from flash with two wait
-states and FPU-heavy 32-bit Thumb code, 1.3 to 1.6 cycles per instruction is a reasonable guess
-for the F302, which puts the duties at about 9 to 11 µs after the interrupt starts and the
-whole interrupt at about 60 to 65 % of the CPU with a step every period. The drive counts
-overruns and the longest interrupt (`drive_overruns`, `drive_cycles_max`); read them on a board.
+JC-ESC's OFF runs the FOC path, since it tracks the rotor at zero current while disarmed. On the
+S2740VC an interrupt without a step (it samples at 62.5 kHz and steps every second period) is
+44 instructions.
+
+Cycles come from QEMU's instruction trace through a Cortex-M4 timing model with the F302's flash
+(two wait states, 64-bit prefetch, a refill on each taken branch, literal loads from flash), so
+they are an estimate; they include 60 cycles of exception entry and exit. The old firmware's
+interrupt (`a179425`, voltage mode at 3200 rad/s, 651 instructions) went through the same model.
+The F446's flash sits behind the ART cache, which this model does not cover.
+
+| Board | Old interrupt | RUN | TRACK | PROBE (longest) | Duties written after |
+| --- | --- | --- | --- | --- | --- |
+| JC-ESC (31.25 kHz, a step every period) | 1195 | 1271 (1256-1308) | 1300 | 1238 (1573) | 654 cycles, 9.1 µs |
+| S2740VC (a step every 32 µs) | | 1250 (1239-1294) | 1264 | 1193 (1520) | 631 cycles, 8.8 µs |
+
+At 72 MHz with a step every 32 µs (2304 cycles), the interrupt takes about 55 % of the CPU on
+the JC-ESC in RUN and TRACK, and the duties are out about 9 µs after it starts, well inside the
+deadline. The spread within a state (about 50 cycles in RUN) is the telemetry publish on one
+step in 21 and the restart of the period. The new step does more than the old one (per-phase
+dead time, decoupling and back-EMF feed-forward, the stationary-frame back-EMF model and flux
+adaptation, the overcurrent trip, telemetry averages, the same work in every state). The drive
+counts overruns and the longest interrupt (`drive_overruns`, `drive_cycles_max`); read them on
+a board.
 
 Outside RUN, TRACK and STOP the duties are the zero vector or the identifier's test voltage,
 and a few steps there can run past the deadline (the end of a probe or of an identification
@@ -98,9 +146,9 @@ which those states allow for.
 
 | From | To | What | How |
 | --- | --- | --- | --- |
-| main loop | core | throttle, run, beeps, derating, external fault, tracking, park | `MotorControl::set_command` (seqlock), read in `finish` |
-| main loop | core | motor and control parameters with their revision | `MotorControl::set_params` (seqlock) |
-| core | main loop | state, fault, speed, angle, d-q current and voltage, power, phi, identification results | `MotorControl::read_telemetry` (`WordPublisher`): every 10 ms, and within 20 steps of a state or fault change, one word per step from `finish` into the back of two buffers, then a swap; currents, voltages and power averaged over the period |
+| main loop | core | throttle, run, beeps, derating, external fault, tracking, park | `MotorControl::set_command` (`Mailbox`: the main loop writes the back of two buffers and flips the front; the core reads the front in place, from the start of each step) |
+| main loop | core | motor and control parameters with their revision | `MotorControl::set_params`: derived into the bank the core is not using and offered; the core takes the offer by switching a pointer, at the next arm (at once while the bridge is off) |
+| core | main loop | state, fault, speed, angle, d-q current and voltage, power, phi, identification results | `MotorControl::read_telemetry` (`WordPublisher`): every 10 ms, and within 21 steps of a state or fault change, one word per step from `finish` into the back of two buffers, then a swap; the currents, voltages and power as sums over the period with their count, divided by the main loop |
 | control interrupt | main loop | gate driver awake (a number per enable, 0 while off or waking) | `drive_gate_awake` |
 | CAN interrupt | main loop | received frames | the queue in `can.cpp` |
 
@@ -174,7 +222,7 @@ control interrupt (review issue 19).
 | 14. Dead time | per phase, from the expected phase current, ramped through zero (`svm.h`) |
 | 15. Power and rating | telemetry reports real power; the rating percentage is clamped to its field |
 | 16. phi | adapted from the stationary-frame model, which includes the omega L i_d term |
-| 17. ISR/main races | the core owns the state machine; seqlocks between contexts |
+| 17. ISR/main races | the core owns the state machine; a mailbox and word publishers between contexts (`seqlock.h`) |
 | 18. DRV8305 | warnings separate from faults, a defined clear path, polling in the main loop, no boot loop |
 | 19. Flash writes | only with the bridge off; GetSet by index too |
 | 20. Comments, calibration | 4096 offset samples per channel (the accumulator has room), comments rewritten with the code |
@@ -182,8 +230,8 @@ control interrupt (review issue 19).
 
 ## Not verified on hardware
 
-Nothing in this rework has run on a board. In particular: the F302's TRGO2 trigger from OC4/OC6
+Nothing in this rework has run on a board, and the cycle counts above are a model's. In particular: the F302's TRGO2 trigger from OC4/OC6
 with their outputs disabled, the F446's temperature conversion alongside the triple injected
 mode, the DRV8305's settings surviving EN_GATE (they are rewritten after each wake regardless),
 the gate driver wake times assumed for the miniquad and the PX4ESC, the S2740VC's dead time, and
-the cycle counts above.
+the cycle counts above (`drive_cycles_max` gives the real ones).

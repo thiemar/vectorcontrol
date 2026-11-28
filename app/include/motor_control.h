@@ -36,9 +36,12 @@ control state machine; the main loop (the supervisor, main.cpp) talks to it
 only through these (seqlock.h), none of which waits:
 
     supervisor --control_params_t--> core   motor and control parameters,
+                                            derived in the main loop into
+                                            the bank the core is not using,
                                             taken when the motor is armed
     supervisor --control_command_t-> core   throttle, arm, beep, derating,
-                                            gate driver faults (every step)
+                                            gate driver faults (read in place
+                                            at every step)
     core --control_telemetry_t--> supervisor   state, estimates, faults, every
                                                10 ms, a word per step
 
@@ -69,6 +72,16 @@ Arming (run = true while OFF or TRACK) takes the latest parameters, then
 probes the rotor: at rest it identifies R and L if asked and starts; turning,
 it initialises the observer from the probe, tracks it for
 CONTROL_SETTLE_S, then runs.
+
+Constant time. Every control step does the same work whatever the state:
+the observer update, the current loop, the outer loop, the lock test and a
+word of telemetry run at every step (with zero inputs while the bridge is
+off, and their results used only where the state needs them). PROBE,
+IDENTIFY and BEEP put their own output in place of the current loop's, at no
+more cost. What the state changes is a few assignments: the parameters
+are derived in the main loop (taking them is a pointer), the probe and the
+identifier keep running sums, so that their last step costs about what any
+other does, and every time limit is a step count worked out at init.
 */
 
 enum control_state_t : uint8_t {
@@ -125,7 +138,7 @@ struct control_params_t {
 };
 
 
-/* From the supervisor, read every step */
+/* From the supervisor, read at every step */
 struct control_command_t {
     uint32_t serial;         /* the supervisor's count of commands: telemetry
                                 echoes the last one the core took */
@@ -153,7 +166,8 @@ the last period; the other fields are as they were at the step that put
 them, and a field is never older than one listed before it, so the state is
 never older than the command it was seen with, and identification results
 never older than their count. Whole words only, in this order (the core's
-telemetry_word_ follows it).
+telemetry_word_ follows it). The core puts the sums and their count;
+read_telemetry, in the main loop, divides.
 */
 struct control_telemetry_t {
     uint32_t command_serial;      /* serial of the last command the core took */
@@ -183,6 +197,7 @@ struct control_telemetry_t {
     float i_ref_a;
     float vbus_v;                 /* the drive's, lightly filtered */
     /* Averages over the period: */
+    uint32_t average_steps;       /* the steps they are over */
     float i_dq_a[2];
     float v_dq_v[2];
     float power_w;                /* real power into the motor; negative regenerates */
@@ -190,17 +205,33 @@ struct control_telemetry_t {
 
 /* The telemetry period, and how many words it is */
 #define CONTROL_TELEMETRY_S 0.01f
-#define CONTROL_TELEMETRY_WORDS 20u
+#define CONTROL_TELEMETRY_WORDS 21u
 
-/* Constants derived from the parameters at each arm, and after identification */
+/*
+Constants derived from the parameters (MotorControl::derive, in the main
+loop), and the part that depends on R and L again after identification
+(derive_rl, in the control interrupt: two divisions)
+*/
 struct control_config_t {
     float rs_r, ls_h, phi0_v_s_per_rad;
     float accel_current_a, max_current_a, braking_current_a;
+    float stop_current_a;         /* STOP brakes at this, within the limit */
     float max_voltage_v, accel_voltage_v;
+    float gain;
     float inv_r_gain;             /* gain / R */
+    float w_c;                    /* current loop bandwidth, rad/s */
+    float inv_t;                  /* 1 / T */
     float outer_lpf;              /* outer loop low-pass per step */
     struct current_loop_config_t current;
     struct observer_config_t observer;
+};
+
+
+/* A bank of parameters: what an arm takes */
+struct control_setup_t {
+    struct control_params_t params;
+    struct control_config_t config;
+    uint32_t revision;
 };
 
 
@@ -247,52 +278,52 @@ public:
 
     /*
     Control interrupt, one control period in two parts. step: this sample's
-    output (the fault checks, the observer, the current loop), which the
-    drive writes before the next update event; finish, after the drive has
-    written it: the supervisor's command, the observer update, the outer
-    loop's current for the next step, the lock and stall checks and the
-    telemetry. Call finish after every step.
+    output (the fault checks, the current loop at the observer's predicted
+    angle), which the drive writes before the next update event; finish,
+    after the drive has written it: the supervisor's command, the observer
+    update, the lock test, the outer loop, the state's decisions for the
+    next step and a word of telemetry. Call finish after every step.
     */
     void step(const struct drive_sample_t& in, struct drive_output_t& out);
     void finish(void);
 
-    /* Main loop */
+    /*
+    Main loop. set_params derives the constants (the divisions) into the
+    bank the core is not using and offers it; the core takes it at the next
+    arm, or at once while the bridge is off. Never waits.
+    */
     void set_params(const struct control_params_t& params, uint32_t revision);
     void set_command(const struct control_command_t& command) {
         command_.write(command);
     }
     /*
-    The last telemetry published; false, with `out` part written, if a
-    publish came part way through the copy (read again). Never waits.
+    The last telemetry published, its averages divided out; false, with `out`
+    part written, if a publish came part way through the copy (read again).
+    Never waits.
     */
-    bool read_telemetry(struct control_telemetry_t& out) const {
-        return telemetry_.try_read(out);
-    }
+    bool read_telemetry(struct control_telemetry_t& out) const;
     /* Changes with every telemetry published */
     uint32_t telemetry_sequence(void) const { return telemetry_.sequence(); }
 
     /*
-    The telemetry's fields as they are now, all at once, with the filtered
-    current and voltage in place of the averages: for the host tests, which
-    check the core step by step. Not for the main loop, which would race
-    the interrupt.
+    The telemetry's fields as they are now, all at once, with the averages
+    of the last period that ended: for the host tests, which check the core
+    step by step. Not for the main loop, which would race the interrupt.
     */
     struct control_telemetry_t snapshot(void) const;
 
     /*
-    The constants for a set of parameters and R, L: what the core uses after
-    an arm. Public for the tests and the supervisor's checks.
+    The constants for a set of parameters and R, L (main loop, and the
+    tests); derive_rl redoes the part that depends on R and L, with two
+    divisions (the control interrupt, after identification).
     */
     static void derive(const struct control_params_t& params, float rs_r,
                        float ls_h, const struct control_limits_t& limits,
                        struct control_config_t& out);
+    static void derive_rl(struct control_config_t& config, float rs_r,
+                          float ls_h);
 
 private:
-    struct params_message_t {
-        struct control_params_t params;
-        uint32_t revision;
-    };
-
     enum probe_result_t : uint8_t {
         PROBE_STILL = 0,
         PROBE_TURNING,
@@ -305,88 +336,102 @@ private:
         PURPOSE_BEEP
     };
 
+    /* What a state does at every step (motor_control.cpp, kModes) */
+    struct mode_t {
+        float observed;      /* 1: its samples feed the observer */
+        float forced;        /* 1: the angle is forced until locked */
+        float adapt;         /* 1: phi adapts while locked */
+        enum drive_bridge_t bridge;
+        float on;            /* 1 if the bridge is on */
+        bool foc;            /* the current loop's output, else special_step_ */
+        bool audio;          /* the beeps on v_q */
+    };
+    static const struct mode_t kModes[8];
+
+    static float clampf_(float x, float lo, float hi);
+    static float signf_(float x);
+    static uint32_t bits_(float x);
+    void use_setup_(uint32_t bank);
+    bool take_setup_(void);
     void enter_(enum control_state_t state);
+    void enter_off_(void);
     void enter_fault_(uint32_t code);
-    bool take_params_(void);
-    bool trusted_(void) const { return !params_.identify || identified_; }
-    void disarmed_step_(float vbus);
+    bool trusted_(void) const { return !params_->identify || identified_; }
+    void arm_(void);
+    void disarmed_(void);
     void begin_probe_(enum purpose_t purpose);
+    enum drive_bridge_t special_step_(const float i_ab[2], bool ready,
+                                      float out_v_ab[2], float out_i_ab[2]);
     void probe_step_(const float i_ab[2], bool ready);
     void probe_emf_(float out_e[2], uint32_t j, uint32_t k) const;
     void probe_done_(enum probe_result_t result, float theta, float omega,
                      float phi);
     void begin_run_(void);
+    void fault_check_(uint32_t drive_fault, float vbus);
     void foc_output_(const float i_ab[2], float vbus, float i_ref,
                      float audio_v, float out_v_ab[2], float out_i_ab[2]);
-    void observe_(const float i_ab[2], const float v_mean[2], int direction,
-                  bool forced, bool adapt_phi);
-    float run_reference_(float vbus);
-    void update_lock_(void);
+    float run_reference_(float drive_limit, float brake_limit) const;
+    float stop_reference_(float brake_limit) const;
+    void reverse_(float drive_limit, float brake_limit);
+    bool lock_test_(void) const;
     bool slow_(void) const;
     void audio_update_(void);
     float audio_step_(void);
     bool armed_(void) const;
     bool bridge_on_(void) const;
-    void telemetry_step_(bool observed);
-    uint32_t telemetry_word_(uint32_t k);
+    void telemetry_step_(void);
+    void telemetry_restart_(void);
+    uint32_t telemetry_word_(uint32_t k) const;
     uint32_t state_word_(void) const;
     uint32_t flags_word_(void) const;
 
     struct control_limits_t limits_;
-    struct control_config_t config_;
-    struct control_params_t params_;
+    const struct control_params_t* params_;
+    struct control_config_t* config_;
     uint32_t params_revision_;
-    uint32_t params_sequence_;   /* of params_in_ when last taken */
+    float mirror_;               /* -1 with params reverse, else 1 */
 
-    Seqlock<struct params_message_t> params_in_;
-    Seqlock<struct control_command_t> command_;
-    WordPublisher<struct control_telemetry_t> telemetry_;
-    struct control_command_t cmd_;
-    float braking_scale_;        /* this step's braking derating, from vbus */
+    const struct control_command_t* cmd_;   /* command_'s front, from this step */
 
     RotorObserver observer_;
     CurrentController current_;
-    MotorIdentifier identifier_;
 
     enum control_state_t state_;
     enum purpose_t purpose_;
     uint32_t fault_;
+    uint32_t drive_fault_;       /* the drive's, at this step */
     uint32_t steps_;
-    uint32_t state_steps_;       /* steps in the present state */
+    uint32_t state_since_;       /* steps_ when the state was entered */
     uint32_t probe_holdoff_;     /* steps until another probe is allowed */
-    int8_t direction_;           /* +1, -1, or 0 (no direction: tracking) */
+    float direction_;            /* +1, -1, or 0 (no direction: tracking) */
     bool locked_;
     bool stationary_;
     bool identified_;            /* config_ R/L measured since the last arm */
     bool have_params_;
 
-    float i_ref_a_;              /* RUN: the current for the next step */
+    /* Time limits in steps, from limits_.t_s */
+    uint32_t settle_steps_, stall_steps_, stop_steps_, fault_hold_steps_;
+    uint32_t probe_holdoff_steps_;
+
+    float i_ref_a_;              /* the current for the next step */
     float vbus_v_;               /* this step's bus voltage, for finish */
     float lead_s_;               /* sample to the middle of its output: 3T/2 - P/2 */
     float v_weight_;             /* P / 2T: the last output's share of a period */
 
     /* The observer update the step leaves to finish */
-    bool observe_pending_;
-    bool observe_forced_;
-    bool observe_phi_;
-    int8_t observe_direction_;
+    bool observe_;               /* false if the step reset the observer */
+    const struct mode_t* observe_mode_;   /* the step's state's */
     float observe_i_ab_[2];
+    float i_dq_a_[2];            /* this sample's, at the angle the current loop used */
     float observe_v_ab_[2];
     float v_last_[2];            /* voltage output last step (core frame) */
     float v_prev_[2];            /* and the step before */
-    float i_out_[2];             /* expected current output last step */
-
-    /* Probe: the start point and up to CONTROL_PROBE_MAX_STEPS samples */
-    float probe_i_[CONTROL_PROBE_MAX_STEPS + 1u][2];
-    uint32_t probe_count_;
-    uint32_t probe_length_;      /* CONTROL_PROBE_STEPS, or the longest */
-    uint32_t probe_tries_;       /* inconsistent probes in a row */
 
     /* Audio (beeps): a square wave on v_q, or on v_d at rest */
     uint32_t beep_count_seen_;
     uint32_t audio_steps_;
-    float audio_phase_;
-    float audio_step_rad_;
+    uint32_t audio_phase_;       /* 2^32 to the turn */
+    uint32_t audio_turn_step_;
     float audio_v_;
 
     uint32_t unlocked_steps_;
@@ -402,13 +447,40 @@ private:
     */
     struct telemetry_sums_t {
         float i_d, i_q, v_d, v_q, power;
-        uint32_t count;
+        uint32_t count;          /* written when the period ends */
     };
     struct telemetry_sums_t sums_[2];
     uint32_t sums_bank_;         /* the bank summing now */
     uint32_t tel_step_;          /* steps into the period */
+    uint32_t tel_end_;           /* its length, or 0 to end it at this step */
     uint32_t tel_period_;        /* steps in a period */
-    float tel_inv_count_;        /* 1 / the last period's count */
-    enum control_state_t tel_state_;
-    uint32_t tel_fault_;
+
+    /*
+    The large and the rarely used, after the rest: the control step reaches
+    the members it uses at every step within VLDR's offset from this
+    (1020 bytes), with no address arithmetic.
+
+    Parameter banks: the core uses setup_[setup_active_]; the main loop
+    fills the other and offers it through setup_pending_ (1 + its index),
+    withdrawing an offer the core has not taken before it writes again. Only
+    the core changes setup_active_, only when it takes an offer.
+    */
+    struct control_setup_t setup_[2];
+    volatile uint32_t setup_active_;
+    volatile uint32_t setup_pending_;
+
+    Mailbox<struct control_command_t> command_;
+    WordPublisher<struct control_telemetry_t> telemetry_;
+    MotorIdentifier identifier_;
+
+    /*
+    Probe: the start point and up to CONTROL_PROBE_MAX_STEPS samples, with
+    their running sums, so that the back-EMF over any span is a few
+    operations
+    */
+    float probe_i_[CONTROL_PROBE_MAX_STEPS + 1u][2];
+    float probe_sum_[CONTROL_PROBE_MAX_STEPS + 2u][2];   /* [m + 1]: to m */
+    uint32_t probe_count_;
+    uint32_t probe_length_;      /* CONTROL_PROBE_STEPS, or the longest */
+    uint32_t probe_tries_;       /* inconsistent probes in a row */
 };

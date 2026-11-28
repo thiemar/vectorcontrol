@@ -400,8 +400,10 @@ void drive_and_gate_driver_faults_latch()
         r.run(0.2);
         r.c.external_fault = 0x1004u;
         r.command();
-        // The command is read after a step's output (finish): it acts on the next step
+        // The command is read at the start of a step: an external fault shuts the
+        // bridge in that step
         r.step();
+        CHECK(r.d.out.bridge == DRIVE_BRIDGE_SHUTDOWN);
         r.step();
         CHECK(r.tel().fault == 0x1004u);
         CHECK(r.d.out.bridge == DRIVE_BRIDGE_SHUTDOWN);

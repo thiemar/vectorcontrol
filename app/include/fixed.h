@@ -60,30 +60,30 @@ SOFTWARE.
 #endif
 
 
+/* sin(pi x) for x in [-1, 1], to about 0.001 */
+inline float __attribute__((always_inline)) sin_half_turns(float x) {
+    const float Q = 3.1f;
+    const float P = 3.6f;
+    const float y = x - x * std::abs(x);
+    return y * (Q + P * std::abs(y));
+}
+
+
 inline void __attribute__((always_inline))
 sin_cos(
     float& sinx,
     float& cosx,
     float x /* x must be in the range [-pi, pi] */
 ) {
-    const float Q = 3.1f;
-    const float P = 3.6f;
-
-    float y;
-
     x *= float(1.0 / M_PI);
-
-    y = x - x * std::abs(x);
-    sinx = y * (Q + P * std::abs(y));
+    sinx = sin_half_turns(x);
 
     /* Calculate the cosine */
     x += 0.5f;
     if (x > 1.0f) {
         x -= 2.0f;
     }
-
-    y = x - x * std::abs(x);
-    cosx = y * (Q + P * std::abs(y));
+    cosx = sin_half_turns(x);
 }
 
 

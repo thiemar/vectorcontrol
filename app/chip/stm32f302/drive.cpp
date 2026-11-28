@@ -54,6 +54,7 @@ sequence interrupts and restarts when it has to.
 #include "hal.h"
 #include "drive.h"
 #include "drive_board.h"
+#include "motor_control_step.h"
 #include "protection.h"
 
 
@@ -106,15 +107,26 @@ static constexpr struct modulator_config_t kModulator =
 static constexpr uint32_t kWakeSteps = drive_wake_steps(kTs);
 
 
-/* Control interrupt state */
-static MotorControl* core_;
-static struct drive_bridge_state_t bridge_;
-static float vbus_v_;
-static uint32_t pending_fault_;   /* from the trip, for the next step */
-static uint8_t skip_;             /* highest duty in force at this sample */
-static uint8_t skip_next_;        /* and from the next UEV */
-static volatile uint32_t overruns_;
-static volatile uint32_t cycles_max_;
+/*
+Control interrupt state, in one block so that the interrupt reaches all of
+it from one address, with its scale factors (from RAM, not the flash
+literal pool)
+*/
+static struct drive_isr_t {
+    MotorControl* core;
+    float amps_per_lsb;           /* kAmpsPerLsb */
+    float beta_amps_per_lsb;      /* and / sqrt(3), for i_a + 2 i_b */
+    float volts_per_lsb;          /* kVoltsPerLsb */
+    float vbus_alpha;             /* kVbusAlpha */
+    struct drive_bridge_state_t bridge;
+    float vbus_v;
+    float inv_vbus;               /* 1 / max(vbus_v, 1), from the last step */
+    uint32_t pending_fault;       /* from the trip, for the next step */
+    uint32_t skip;                /* highest duty in force at this sample */
+    uint32_t skip_next;           /* and from the next UEV */
+    volatile uint32_t overruns;
+    volatile uint32_t cycles_max;
+} isr_;
 
 /* Main loop state */
 static float temp_degc_;
@@ -137,17 +149,17 @@ void drive_emergency_off(void) {
 
 
 uint32_t drive_overruns(void) {
-    return overruns_;
+    return isr_.overruns;
 }
 
 
 uint32_t drive_cycles_max(void) {
-    return cycles_max_;
+    return isr_.cycles_max;
 }
 
 
 uint32_t drive_gate_awake(void) {
-    return drive_bridge_awake(bridge_);
+    return drive_bridge_awake(isr_.bridge);
 }
 
 
@@ -198,29 +210,28 @@ static inline uint32_t drive_compare_(uint16_t ticks) {
 
 /* The control interrupt: ADC1 end of injected sequence, every PWM period */
 extern "C" void stm32_adc12(void) {
+    struct drive_isr_t& d = isr_;
     const uint32_t start = hal_cycles();
 
-    int32_t a = int16_t(getreg32(STM32_ADC1_JDR1));
-    int32_t b = int16_t(getreg32(STM32_ADC1_JDR2));
-    int32_t c = int16_t(getreg32(STM32_ADC1_JDR3));
+    const int32_t a = int16_t(getreg32(STM32_ADC1_JDR1));
+    const int32_t b = int16_t(getreg32(STM32_ADC1_JDR2));
+    const int32_t c = int16_t(getreg32(STM32_ADC1_JDR3));
     const uint32_t vbus_lsb = getreg32(STM32_ADC1_JDR4);
     putreg32(ADC_INT_JEOS, STM32_ADC1_ISR);
 
     /* The first sample after the UEV: the last step's duties are in force */
     const bool step = getreg32(STM32_TIM1_SR) & ATIM_SR_UIF;
-    if (step) {
+    if (LIKELY(step)) {
         putreg32(~ATIM_SR_UIF, STM32_TIM1_SR);
-        skip_ = skip_next_;
+        d.skip = d.skip_next;
     }
 
-    /* The phase with the shortest low-side window, from the other two */
-    if (skip_ == 0u) {
-        a = -b - c;
-    } else if (skip_ == 1u) {
-        b = -a - c;
-    } else {
-        c = -a - b;
-    }
+    /*
+    The phase with the shortest low-side window, from the other two (the
+    third phase is only ever needed through these two)
+    */
+    const int32_t ia = d.skip == 0u ? -b - c : a;
+    const int32_t ib = d.skip == 1u ? -a - c : b;
 
 #ifdef BOARD_PHASE_CURRENT_TRIP_A
     /*
@@ -228,36 +239,33 @@ extern "C" void stm32_adc12(void) {
     switches the bridge off at once, and the core latches the fault at its
     next step
     */
-    if (protection_phase_overcurrent_lsb(a, b, kTripLsb)) {
+    if (UNLIKELY(protection_phase_overcurrent_lsb(ia, ib, kTripLsb))) {
         drive_outputs_(false);
-        bridge_.outputs_on = false;
-        pending_fault_ = CONTROL_FAULT_PHASE_OVERCURRENT;
+        d.bridge.outputs_on = false;
+        d.pending_fault = CONTROL_FAULT_PHASE_OVERCURRENT;
     }
 #endif
 
-    if (!step) {
+    if (UNLIKELY(!step)) {
         return;
     }
 
     struct drive_sample_t in;
-    in.i_ab_a[0] = float(a) * kAmpsPerLsb;
-    in.i_ab_a[1] = float(a + 2 * b) *
-                   float(BOARD_ADC_VREF_V / 4096.0 * BOARD_CURRENT_A_PER_V /
-                         1.7320508075688772);
-    vbus_v_ += (float(vbus_lsb) * kVoltsPerLsb - vbus_v_) * kVbusAlpha;
-    in.vbus_v = vbus_v_;
-    in.fault = pending_fault_;
-    pending_fault_ = 0u;
-    in.bridge_ready = drive_bridge_ready(bridge_);
+    in.i_ab_a[0] = float(ia) * d.amps_per_lsb;
+    in.i_ab_a[1] = float(ia + 2 * ib) * d.beta_amps_per_lsb;
+    d.vbus_v += (float(vbus_lsb) * d.volts_per_lsb - d.vbus_v) * d.vbus_alpha;
+    in.vbus_v = d.vbus_v;
+    in.fault = d.pending_fault;
+    d.pending_fault = 0u;
+    in.bridge_ready = drive_bridge_ready(d.bridge);
 
     struct drive_output_t out;
-    core_->step(in, out);
+    d.core->step(in, out);
 
     struct modulator_output_t m;
-    if (drive_bridge_apply(bridge_, out.bridge, kWakeSteps,
-                           [](bool on) { drive_outputs_(on); })) {
-        modulator_update(kModulator, out.v_ab_v, out.i_ab_a,
-                         1.0f / std::max(vbus_v_, 1.0f), m);
+    if (LIKELY(drive_bridge_apply(d.bridge, out.bridge, kWakeSteps,
+                                  [](bool on) { drive_outputs_(on); }))) {
+        modulator_update(kModulator, out.v_ab_v, out.i_ab_a, d.inv_vbus, m);
     } else {
         m.ticks[0] = m.ticks[1] = m.ticks[2] = uint16_t(kTop / 2);
         m.max_phase = 0u;
@@ -271,19 +279,21 @@ extern "C" void stm32_adc12(void) {
     putreg32(drive_compare_(m.ticks[2]), STM32_TIM1_CCR3);
     putreg32(uint32_t(ccr4), STM32_TIM1_CCR4);
     putreg32(uint32_t(ccr6), STM32_TIM1_CCR6);
-    skip_next_ = m.max_phase;
+    d.skip_next = m.max_phase;
 
     /* Past the next UEV: these duties load a period late */
-    if (getreg32(STM32_TIM1_SR) & ATIM_SR_UIF) {
-        overruns_ = overruns_ + 1u;
+    if (UNLIKELY(getreg32(STM32_TIM1_SR) & ATIM_SR_UIF)) {
+        d.overruns = d.overruns + 1u;
     }
 
-    /* The rest of the step, which does not change the output */
-    core_->finish();
+    /* The rest of the step, which does not change the output (inline too) */
+    d.core->finish();
+    /* The modulator's scale for the next step, off the path to the duties */
+    d.inv_vbus = 1.0f / std::max(d.vbus_v, 1.0f);
 
     const uint32_t cycles = hal_cycles() - start;
-    if (cycles > cycles_max_) {
-        cycles_max_ = cycles;
+    if (cycles > d.cycles_max) {
+        d.cycles_max = cycles;
     }
 }
 
@@ -431,7 +441,8 @@ static void drive_calibrate_(void) {
         putreg32(ADC_OFR_OFFSETY_EN | ADC_OFR_OFFSETY_CH(channel[p]) |
                  ADC_OFR_OFFSETY((sum[p] + 2048u) >> 12u), ofr[p]);
     }
-    vbus_v_ = float(sum[3]) * (kVoltsPerLsb / 4096.0f);
+    isr_.vbus_v = float(sum[3]) * (kVoltsPerLsb / 4096.0f);
+    isr_.inv_vbus = 1.0f / std::max(isr_.vbus_v, 1.0f);
 
     putreg32(getreg32(STM32_ADC1_CR) | ADC_CR_ADSTART, STM32_ADC1_CR);
     while (!(getreg32(STM32_ADC1_ISR) & ADC_INT_EOC));
@@ -440,12 +451,17 @@ static void drive_calibrate_(void) {
 
 
 void drive_start(MotorControl& core) {
-    core_ = &core;
-    pending_fault_ = 0u;
-    skip_ = skip_next_ = 0u;
-    overruns_ = 0u;
-    cycles_max_ = 0u;
-    drive_bridge_init(bridge_, true);
+    isr_.core = &core;
+    isr_.amps_per_lsb = kAmpsPerLsb;
+    isr_.beta_amps_per_lsb = float(BOARD_ADC_VREF_V / 4096.0 *
+                                   BOARD_CURRENT_A_PER_V / 1.7320508075688772);
+    isr_.volts_per_lsb = kVoltsPerLsb;
+    isr_.vbus_alpha = kVbusAlpha;
+    isr_.pending_fault = 0u;
+    isr_.skip = isr_.skip_next = 0u;
+    isr_.overruns = 0u;
+    isr_.cycles_max = 0u;
+    drive_bridge_init(isr_.bridge, true);
 
     drive_init_timer_();
     drive_init_adc_();
@@ -458,7 +474,7 @@ void drive_start(MotorControl& core) {
     drive_calibrate_();
     if (BOARD_GATE_OFF_TO_COAST) {
         board_gate_enable(false);
-        bridge_.gate_on = false;
+        isr_.bridge.gate_on = false;
     }
 
     /* Hardware triggers from TIM1_TRGO2 from now on, the interrupt at each */

@@ -1,7 +1,8 @@
-// The seqlock and the word publisher between the control interrupt and the main loop
+// The mailbox and the word publisher between the control interrupt and the main loop
 // (seqlock.h, review issue 17). A timer signal stands in for the interrupt: on one thread, like
 // the single core, it runs to completion in the middle of whatever the "main loop" was doing,
-// including part way through a copy. No read may ever return a torn value, and no read waits.
+// including part way through a write or a copy. No read may ever see a torn value, and no read
+// waits.
 #include <csignal>
 #include <cstdint>
 #include <cstring>
@@ -36,11 +37,11 @@ Block filled(uint32_t x)
     return b;
 }
 
-Seqlock<Block> g_to_isr;             // main loop writes, the "interrupt" try_reads
+Mailbox<Block> g_to_isr;             // main loop writes, the "interrupt" reads in place
 WordPublisher<Block> g_from_isr;     // the "interrupt" puts words, the main loop try_reads
 volatile uint32_t g_isr_count = 0;
-volatile uint32_t g_isr_torn = 0;      // try_read refused a copy part way through a write
-volatile uint32_t g_isr_bad = 0;       // try_read returned a torn copy (must stay 0)
+volatile uint32_t g_isr_new = 0;       // the interrupt saw a newer value than last time
+volatile uint32_t g_isr_bad = 0;       // the interrupt saw a torn or older value (must stay 0)
 volatile uint32_t g_isr_last = 0;
 uint32_t g_isr_value = 1;
 uint32_t g_isr_word = 0;
@@ -48,15 +49,14 @@ uint32_t g_isr_word = 0;
 // A few words per tick, published once all 64 are out, as the core does its telemetry
 void on_timer(int)
 {
-    Block b;
-    if (g_to_isr.try_read(b)) {
-        if (!consistent(b) || b.v[0] < g_isr_last) {
-            g_isr_bad = g_isr_bad + 1u;
-        }
-        g_isr_last = b.v[0];
-    } else {
-        g_isr_torn = g_isr_torn + 1u;
+    const Block& b = g_to_isr.front();
+    if (!consistent(b) || b.v[0] < g_isr_last) {
+        g_isr_bad = g_isr_bad + 1u;
     }
+    if (b.v[0] > g_isr_last) {
+        g_isr_new = g_isr_new + 1u;
+    }
+    g_isr_last = b.v[0];
     for (uint32_t k = 0; k < 16u; k++) {
         g_from_isr.put(g_isr_word, g_isr_value);
         if (++g_isr_word == 64u) {
@@ -105,21 +105,23 @@ void no_torn_values_either_way()
     CHECK(main_bad == 0u);
     CHECK(g_isr_bad == 0u);
     // The test only means something if the interrupt did land inside the copies
-    CHECK(g_isr_torn > 0u);
+    CHECK(g_isr_new > 1000u);
     CHECK(main_retries > 0u);
     CHECK(last_seen > 100u);
 }
 
-void sequence_changes_on_every_write()
+void the_mailbox_front_is_the_last_write()
 {
-    Seqlock<int> s;
+    Mailbox<int> s;
     const uint32_t a = s.sequence();
+    CHECK(s.front() == 0);
     s.write(3);
     CHECK(s.sequence() != a);
-    CHECK((s.sequence() & 1u) == 0u);
-    int out = 0;
-    CHECK(s.try_read(out));
-    CHECK(out == 3);
+    CHECK(s.front() == 3);
+    // The interrupt's last front is not written over by the next write, only by the one after
+    const int* last = &s.front();
+    s.write(4);
+    CHECK(*last == 3 && s.front() == 4);
 }
 
 }  // namespace
@@ -150,7 +152,7 @@ void the_publisher_shows_only_whole_values()
 }
 
 TEST_MAIN({
-    sequence_changes_on_every_write();
+    the_mailbox_front_is_the_last_write();
     the_publisher_shows_only_whole_values();
     no_torn_values_either_way();
 })

@@ -47,19 +47,62 @@ bool MotorIdentifier::plausible(float rs_r, float ls_h, float t_s) {
 }
 
 
+/*
+sin and cos by their series, for |x| up to pi / 2 (to about 1e-7): the
+tests' rotations, once, in the main context. sin_cos (fixed.h) is good to
+about 1e-3, which a phasor turned by it every step would accumulate.
+*/
+static void series_sin_cos_(float& out_s, float& out_c, float x) {
+    const float x2 = x * x;
+    out_s = x * (1.0f - x2 / 6.0f * (1.0f - x2 / 20.0f * (1.0f - x2 / 42.0f *
+            (1.0f - x2 / 72.0f * (1.0f - x2 / 110.0f)))));
+    out_c = 1.0f - x2 / 2.0f * (1.0f - x2 / 12.0f * (1.0f - x2 / 30.0f *
+            (1.0f - x2 / 56.0f * (1.0f - x2 / 90.0f))));
+}
+
+
 void MotorIdentifier::configure(float t_s, float pwm_period_s,
                                 const struct identifier_limits_t& limits) {
-    t_s_ = t_s;
     /*
     The output applies from the next update event, P / 2 before the next
     sample, for a whole period: its middle is 3 T / 2 - P / 2 after this
-    sample.
+    sample. The newest output covers w of a sampling interval.
     */
-    lead_ = 1.5f - 0.5f * pwm_period_s / t_s;
-    /* The fraction of a sampling interval the newest output covers */
-    w_ = 0.5f * pwm_period_s / t_s;
+    const float lead = 1.5f - 0.5f * pwm_period_s / t_s;
+    const float w = 0.5f * pwm_period_s / t_s;
+
+    t_s_ = t_s;
     limits_ = limits;
     phase_ = PHASE_FAILED;
+    test_ = &tests_[4];
+
+    for (uint32_t k = 0; k < 4u; k++) {
+        struct test_t& x = tests_[k];
+        const float f = limits.start_frequency_hz / float(1u << k);
+        const float d = float(2.0 * M_PI) * f * t_s;
+        series_sin_cos_(x.step_s, x.step_c, d);
+        series_sin_cos_(x.half_s, x.half_c, 0.5f * d);
+        series_sin_cos_(x.lead_s, x.lead_c, d * lead);
+        /* end_test_ has the model */
+        x.k_r = (1.0f - w) * x.step_c + w;
+        x.k_i = -(1.0f - w) * x.step_s;
+        x.l_scale = t_s / (2.0f * x.half_s);
+        x.samples = std::max<uint32_t>(ID_AC_MIN_SAMPLES,
+                                       uint32_t(ID_AC_CYCLES / (f * t_s)));
+    }
+
+    /* DC: along alpha, so no phase current is near zero */
+    struct test_t& dc = tests_[4];
+    dc.step_s = dc.half_s = dc.lead_s = 0.0f;
+    dc.step_c = dc.half_c = dc.lead_c = 1.0f;
+    dc.k_r = dc.k_i = dc.l_scale = 0.0f;
+    dc.samples = uint32_t(ID_DC_SECONDS / t_s);
+
+    for (uint32_t k = 0; k < 5u; k++) {
+        /* The second half of a test is averaged */
+        inv_counts_[k] = 1.0f / float(tests_[k].samples - tests_[k].samples / 2u);
+    }
+    floor_a_ = std::max(limits.min_current_a, 0.25f * limits.max_current_a);
 }
 
 
@@ -68,7 +111,8 @@ void MotorIdentifier::start(void) {
     ac_index_ = 0u;
     retries_ = 0u;
     v_ = limits_.start_voltage_v;
-    angle_ = 0.0f;
+    phasor_[0] = 0.0f;
+    phasor_[1] = 1.0f;
     rs_r_ = ls_h_ = 0.0f;
     begin_test_();
 }
@@ -77,19 +121,23 @@ void MotorIdentifier::start(void) {
 void MotorIdentifier::begin_test_(void) {
     samples_ = 0u;
     acc_[0] = acc_[1] = 0.0f;
-    acc_count_ = 0u;
     if (phase_ == PHASE_AC) {
-        const float f = limits_.start_frequency_hz /
-                        float(1u << ac_index_);
-        angle_step_ = float(2.0 * M_PI) * f * t_s_;
-        test_samples_ = std::max<uint32_t>(ID_AC_MIN_SAMPLES,
-                                 uint32_t(ID_AC_CYCLES / (f * t_s_)));
+        test_ = &tests_[ac_index_];
+        inv_count_ = inv_counts_[ac_index_];
     } else {
-        /* DC: along alpha, so no phase current is near zero */
-        angle_step_ = 0.0f;
-        angle_ = 0.0f;
-        test_samples_ = uint32_t(ID_DC_SECONDS / t_s_);
+        test_ = &tests_[4];
+        inv_count_ = inv_counts_[4];
+        phasor_[0] = 0.0f;
+        phasor_[1] = 1.0f;
     }
+}
+
+
+/* (s, c) turned by the rotation (rs, rc) */
+static inline void turn_(float& out_s, float& out_c, float s, float c,
+                         float rs, float rc) {
+    out_s = s * rc + c * rs;
+    out_c = c * rc - s * rs;
 }
 
 
@@ -111,14 +159,14 @@ void MotorIdentifier::update(const float i_ab[2], float out_v_ab[2],
         /* A single sample far over: halve the voltage and start again */
         lower_or_fail_(true);
     } else {
-        if (samples_ >= test_samples_ / 2u) {
+        const struct test_t& x = *test_;
+        if (samples_ >= x.samples / 2u) {
             /* The current in the frame of the last output's angle plus half a step */
-            sin_cos(s, c, wrap_(angle_ + 0.5f * angle_step_));
+            turn_(s, c, phasor_[0], phasor_[1], x.half_s, x.half_c);
             acc_[0] += i_ab[0] * c + i_ab[1] * s;
             acc_[1] += i_ab[1] * c - i_ab[0] * s;
-            acc_count_++;
         }
-        if (++samples_ >= test_samples_) {
+        if (++samples_ >= x.samples) {
             end_test_();
         }
     }
@@ -128,8 +176,12 @@ void MotorIdentifier::update(const float i_ab[2], float out_v_ab[2],
         return;
     }
 
-    angle_ = wrap_(angle_ + angle_step_);
-    sin_cos(s, c, angle_);
+    /* The next output's angle, its magnitude held at one */
+    const struct test_t& x = *test_;
+    turn_(s, c, phasor_[0], phasor_[1], x.step_s, x.step_c);
+    const float norm = 1.5f - 0.5f * (s * s + c * c);
+    phasor_[0] = s = s * norm;
+    phasor_[1] = c = c * norm;
     const float v = phase_ == PHASE_DC2 ? 2.0f * v_ : v_;
     out_v_ab[0] = v * c;
     out_v_ab[1] = v * s;
@@ -146,15 +198,14 @@ void MotorIdentifier::update(const float i_ab[2], float out_v_ab[2],
     same in both DC tests and cancels with the dead time in R.
     */
     if (phase_ == PHASE_AC) {
-        const float floor_a = std::max(limits_.min_current_a, 0.25f * i_max);
+        const float floor_a = floor_a_;
         if (i_sq > 0.0625f * floor_a * floor_a) {
-            sin_cos(s, c, angle_step_ * lead_);
             const float scale = i_sq < floor_a * floor_a ?
                                 floor_a / std::sqrt(i_sq) : 1.0f;
-            out_i_ab[0] = scale * (i_ab[0] * c - i_ab[1] * s);
-            out_i_ab[1] = scale * (i_ab[0] * s + i_ab[1] * c);
+            out_i_ab[0] = scale * (i_ab[0] * x.lead_c - i_ab[1] * x.lead_s);
+            out_i_ab[1] = scale * (i_ab[0] * x.lead_s + i_ab[1] * x.lead_c);
         } else {
-            sin_cos(s, c, wrap_(angle_ + 0.5f * angle_step_));
+            turn_(s, c, s, c, x.half_s, x.half_c);
             out_i_ab[0] = floor_a * c;
             out_i_ab[1] = floor_a * s;
         }
@@ -166,12 +217,11 @@ void MotorIdentifier::update(const float i_ab[2], float out_v_ab[2],
 
 
 void MotorIdentifier::end_test_(void) {
-    const float n = acc_count_ ? 1.0f / float(acc_count_) : 0.0f;
-    const float i_d = acc_[0] * n, i_q = acc_[1] * n;
+    const float i_d = acc_[0] * inv_count_, i_q = acc_[1] * inv_count_;
     const float i_min = limits_.min_current_a;
     const float i_max = limits_.max_current_a;
     const bool ac = phase_ == PHASE_AC;
-    float level, high, low;
+    float high, low;
 
     if (phase_ == PHASE_DC2) {
         /* Twice the first DC test's voltage: within the overcurrent guard */
@@ -181,11 +231,14 @@ void MotorIdentifier::end_test_(void) {
         return;
     }
 
-    /* The fundamental's amplitude (AC) or the current along the vector (DC) */
-    level = ac ? __VSQRTF(i_d * i_d + i_q * i_q) : std::abs(i_d);
+    /*
+    The fundamental's amplitude (AC) or the current along the vector (DC),
+    squared
+    */
+    const float level_sq = ac ? i_d * i_d + i_q * i_q : i_d * i_d;
     high = ac ? i_max : 0.5f * i_max;   /* DC1: room for DC2 */
     /* AC: a quarter of the limit, so the dead time's error is small */
-    low = ac ? std::max(i_min, 0.25f * i_max) : i_min;
+    low = ac ? floor_a_ : i_min;
     if (!ac && v_ <= limits_.min_voltage_v) {
         /* A low-resistance motor at the lowest voltage: DC2 to 2 i_max */
         high = i_max;
@@ -195,8 +248,8 @@ void MotorIdentifier::end_test_(void) {
         low = 0.25f * i_min;
     }
 
-    if (level > high || level < low) {
-        lower_or_fail_(level > high);
+    if (level_sq > high * high || level_sq < low * low) {
+        lower_or_fail_(level_sq > high * high);
         return;
     }
 
@@ -216,13 +269,9 @@ void MotorIdentifier::end_test_(void) {
         the current (the dead time, the switches' drop) changes the real part,
         R, and leaves L alone (to the extent the error follows the current).
         */
-        const float d = angle_step_;
-        float sd, cd, sh, ch;
-        sin_cos(sd, cd, d);
-        sin_cos(sh, ch, 0.5f * d);
-        const float k_r = (1.0f - w_) * cd + w_, k_i = -(1.0f - w_) * sd;
-        inductance_[ac_index_] = t_s_ * v_ * (k_i * i_d - k_r * i_q) /
-                                 (level * level * 2.0f * sh);
+        const struct test_t& x = *test_;
+        inductance_[ac_index_] = v_ * (x.k_i * i_d - x.k_r * i_q) *
+                                 x.l_scale / level_sq;
         if (++ac_index_ >= 4u) {
             /* The DC tests start low: the AC voltage can be far too much */
             phase_ = PHASE_DC1;
@@ -252,20 +301,20 @@ void MotorIdentifier::lower_or_fail_(bool high) {
 
 
 void MotorIdentifier::finish_(void) {
-    float w, sum_wx, sum_ww, di;
+    float w, sum_wx, di;
 
     /*
     L: the four tests weighted by w^2 (a least-squares line w L through the
-    reactances), as the higher frequencies measure it best
+    reactances), as the higher frequencies measure it best; the weights sum
+    to 1 + 1/4 + 1/16 + 1/64
     */
-    sum_wx = sum_ww = 0.0f;
+    sum_wx = 0.0f;
     w = 1.0f;
     for (uint32_t k = 0; k < 4u; k++) {
         sum_wx += w * inductance_[k];
-        sum_ww += w;
         w *= 0.25f;
     }
-    ls_h_ = sum_wx / sum_ww;
+    ls_h_ = sum_wx * (64.0f / 85.0f);
 
     /* R: the DC slope, which the dead-time drop does not bias */
     di = dc_i_[1] - dc_i_[0];
