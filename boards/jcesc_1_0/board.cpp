@@ -22,13 +22,13 @@ SOFTWARE.
 
 
 /*
-Note: this file is NOT built directly. Instead, it is conditionally included
-by hal.cpp
+Note: this file is NOT built directly. Instead, it is included by
+app/src/hal.cpp
 */
 
 #include <stm32f10xxx_dma.h>
 #include <stm32f30xxx_adc.h>
-#include "drv8305.h"
+#include "drv8305_settings.h"
 
 
 /* These two are externally useful */

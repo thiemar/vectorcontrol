@@ -1,6 +1,6 @@
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
-set(VC_HOST_CONFIG "${CMAKE_CURRENT_SOURCE_DIR}/host_config.h")
+set(VC_HOST_CONFIG "${VC_BOARD_DIR}/board.h")
 
 # The portable control, estimation, protection and driver code, built for the host exactly as
 # listed for the firmware.
@@ -12,7 +12,9 @@ target_compile_options(vc_core_host PUBLIC -include "${VC_HOST_CONFIG}"
 
 function(vc_test name)
     add_executable(${name} ${ARGN})
-    target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    # The repository root too, so a test can include a board's portable settings
+    # (boards/<board>/drv8305_settings.h).
+    target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${VC_ROOT}")
     target_compile_options(${name} PRIVATE ${VC_WARNINGS} ${VC_HOST_SANITIZERS})
     target_link_options(${name} PRIVATE ${VC_HOST_SANITIZERS})
     target_link_libraries(${name} PRIVATE vc_core_host)

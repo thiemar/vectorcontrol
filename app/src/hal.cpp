@@ -204,12 +204,10 @@ void hal_restart(void) {
 }
 
 
-#if defined(S2740VC_1_0)
-    #include "hal_s2740vc_1_0.cpp"
-#elif defined(PX4ESC_1_6)
-    #include "hal_px4esc_1_6.cpp"
-#elif defined(JCESC_1_0)
-    #include "hal_jcesc_1_0.cpp"
-#elif defined(MINIQUAD_1_0)
-    #include "hal_miniquad_1_0.cpp"
-#endif /* S2740VC_1_0 */
+/*
+The board's half of the HAL: pins, timers, ADC and gate driver, from
+boards/<board>/board.cpp (that directory is on the include path). It is
+compiled here, as part of this translation unit, because it uses the static
+state and helpers above.
+*/
+#include "board.cpp"

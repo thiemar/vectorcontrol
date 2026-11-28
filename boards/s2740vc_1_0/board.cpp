@@ -22,18 +22,55 @@ SOFTWARE.
 
 
 /*
-Note: this file is NOT built directly. Instead, it is conditionally included
-by hal.cpp
+Note: this file is NOT built directly. Instead, it is included by
+app/src/hal.cpp
 */
 
+#include <stm32_dac.h>
 #include <stm32f10xxx_dma.h>
 #include <stm32f30xxx_adc.h>
-#include "drv8305.h"
 
+/*
+ESC revision 2 board pin definitions - STM32F302
+
+PIN   PORT   NUMBER    FUNCTION
+  1      -        -    VDD1
+  2      F        0    OSC_IN
+  3      F        1    -
+  4      -        -    NRST - debug access
+  5      -        -    VDDA
+  6      -        -    VSSA
+  7      A        0    ADC1_IN1 - Phase A current sense
+  8      A        1    ADC1_IN2 - Phase B current sense
+  9      A        2    ADC1_IN3 - Phase C current sense
+ 10      A        3    ADC1_IN4 - VSENSE
+ 11      A        4    DAC1_OUT1 - Vref
+ 12      A        5    -
+ 13      A        6    -
+ 14      A        7    -
+ 15      B        0    -
+ 16      -        -    VSS2
+ 17      -        -    VDD2
+ 18      A        8    TIM1_CH1 - Phase A PWM
+ 19      A        9    TIM1_CH2 - Phase B PWM
+ 20      A       10    TIM1_CH3 - Phase C PWM
+ 21      A       11    CAN_RX
+ 22      A       12    CAN_TX
+ 23      A       13    SWDIO - debug access
+ 24      A       14    SWCLK - debug access
+ 25      A       15    -
+ 26      B        3    TRACESWO - debug access
+ 27      B        4    -
+ 28      B        5    -
+ 29      B        6    /CAN_SILENT
+ 30      B        7    -
+ 31      -        -    BOOT0
+ 32      -        -    VSS1
+*/
 
 /* These two are externally useful */
 extern const uint32_t hal_core_frequency_hz = 72000000u;
-extern const uint32_t hal_pwm_frequency_hz = 31250u;
+extern const uint32_t hal_pwm_frequency_hz = 62500u;
 
 const uint32_t hal_adc_frequency_hz = hal_core_frequency_hz;
 
@@ -57,7 +94,7 @@ const float hal_adc_sample_periods = 7.5f;
 const float hal_adc_sample_time_ns =
     1e9f * (3.0f * hal_adc_sample_periods + 2.0f * 13.5f) /
     hal_adc_frequency_hz;
-const float hal_adc_shunt_settling_time_ns = 300.0f;
+const float hal_adc_shunt_settling_time_ns = 100.0f;
 const uint32_t hal_adc_sample_time_ticks =
     (uint32_t)(hal_adc_sample_time_ns * hal_core_frequency_hz * 1e-9f + 0.5f);
 const uint32_t hal_adc_settling_time_ticks =
@@ -68,8 +105,8 @@ const uint32_t hal_adc_settling_time_ticks =
 /* Board parameters */
 const float hal_nominal_mcu_vdd_v = 3.3f;
 const float hal_current_sense_gain_v_per_v = 20.0f;
-const float hal_current_sense_r = 0.002f;
-const float hal_vbus_gain_v_per_v = 1.07f / (20.0f + 1.07f);
+const float hal_current_sense_r = 0.001f;
+const float hal_vbus_gain_v_per_v = 1.0f / (20.0f + 1.0f);
 const uint32_t hal_adc_full_scale_lsb = 1u << 12u;
 const float hal_adc_v_per_lsb =
     hal_nominal_mcu_vdd_v / (float)hal_adc_full_scale_lsb;
@@ -93,9 +130,17 @@ extern const float hal_control_t_s =
     (float)((1 + hal_pwm_control_rate_div) / 2) / (float)hal_pwm_frequency_hz;
 
 
-#define HAL_ADC_PHASE_A_I_CHANNEL 1u
-#define HAL_ADC_PHASE_B_I_CHANNEL 2u
-#define HAL_ADC_PHASE_C_I_CHANNEL 3u
+/*
+Phase overcurrent trip level in ADC counts (offset-corrected, right-aligned
+12-bit): one count is hal_full_scale_current_a / 4096 amps.
+*/
+static const int32_t hal_phase_current_trip_lsb_ =
+    int32_t(BOARD_PHASE_CURRENT_TRIP_A * 4096.0f / hal_full_scale_current_a);
+
+
+#define HAL_ADC_PHASE_A_CHANNEL 1u
+#define HAL_ADC_PHASE_B_CHANNEL 2u
+#define HAL_ADC_PHASE_C_CHANNEL 3u
 #define HAL_ADC_VBUS_CHANNEL 4u
 #define HAL_ADC_TEMP_CHANNEL 16u
 
@@ -247,6 +292,20 @@ PERF_COUNT_START
     hal_read_phase_shunts_(phase_current_lsb, prev_pwm_sector);
 
     /*
+    The board has no hardware overcurrent protection, so check every sample:
+    a phase above the trip level switches the bridge off at once and latches
+    a fault, which keeps the controller stopped until reset.
+    */
+    if (protection_phase_overcurrent_lsb(phase_current_lsb[0],
+                                         phase_current_lsb[1],
+                                         hal_phase_current_trip_lsb_) &&
+            !fault_) {
+        putreg32(0u, STM32_TIM1_BDTR);
+        pwm_state_ = HAL_PWM_STATE_OFF;
+        fault_ = PROTECTION_FAULT_PHASE_OVERCURRENT;
+    }
+
+    /*
     Clarke transformation for balanced systems
 
     i_alpha = i_a,
@@ -272,28 +331,12 @@ PERF_COUNT_START
     prev_v_ab[1] = last_v_ab[1];
 
     ab_ticks[0] = int32_t(out_v_ab[0] * vbus_inv *
-                          float(hal_pwm_period_ticks / 32768.0));
+                          float(hal_pwm_half_period_ticks / 32768.0));
     ab_ticks[1] = int32_t(out_v_ab[1] * vbus_inv *
-                          float(hal_pwm_period_ticks / 32768.0));
+                          float(hal_pwm_half_period_ticks / 32768.0));
 
-    if (ab_ticks[0] > 15) {
-        ab_ticks[0] -= 15;
-    } else if (ab_ticks[0] < -15) {
-        ab_ticks[0] += 15;
-    } else {
-        ab_ticks[0] = 0;
-    }
-
-    if (ab_ticks[1] > 15) {
-        ab_ticks[1] -= 15;
-    } else if (ab_ticks[1] < -15) {
-        ab_ticks[1] += 15;
-    } else {
-        ab_ticks[1] = 0;
-    }
-
-    last_v_ab[0] = ab_ticks[0] * vbus * float(1.0 / hal_pwm_period_ticks);
-    last_v_ab[1] = ab_ticks[1] * vbus * float(1.0 / hal_pwm_period_ticks);
+    last_v_ab[0] = ab_ticks[0] * vbus * float(1.0 / hal_pwm_half_period_ticks);
+    last_v_ab[1] = ab_ticks[1] * vbus * float(1.0 / hal_pwm_half_period_ticks);
 
     prev_pwm_sector = last_pwm_sector;
 
@@ -372,6 +415,13 @@ static void hal_init_tim_() {
 
 
 static void hal_init_adc_() {
+    /*
+    Init DAC for the current sense voltage reference (1.65 V) -- no special
+    features, just enable it and write the data.
+    */
+    putreg32(getreg32(STM32_DAC_CR) | DAC_CR_EN, STM32_DAC_CR);
+    putreg32(0x800u, STM32_DAC_DHR12R1);
+
     /* Enable the ADC voltage regulator */
     putreg32(getreg32(STM32_ADC1_CR) & ~ADC_CR_ADVREGEN_MASK, STM32_ADC1_CR);
     putreg32(getreg32(STM32_ADC1_CR) | ADC_CR_ADVREGEN_ENABLED,
@@ -421,9 +471,9 @@ static void hal_init_adc_() {
              (HAL_ADC_TEMP_CHANNEL << ADC_SQR1_SQ2_SHIFT),
              STM32_ADC1_SQR1);
 
-    putreg32((ADC_SMPR_7p5 << (HAL_ADC_PHASE_A_I_CHANNEL * 3u)) |
-             (ADC_SMPR_7p5 << (HAL_ADC_PHASE_B_I_CHANNEL * 3u)) |
-             (ADC_SMPR_7p5 << (HAL_ADC_PHASE_C_I_CHANNEL * 3u)) |
+    putreg32((ADC_SMPR_7p5 << (HAL_ADC_PHASE_A_CHANNEL * 3u)) |
+             (ADC_SMPR_7p5 << (HAL_ADC_PHASE_B_CHANNEL * 3u)) |
+             (ADC_SMPR_7p5 << (HAL_ADC_PHASE_C_CHANNEL * 3u)) |
              (ADC_SMPR_61p5 << (HAL_ADC_VBUS_CHANNEL * 3u)),
              STM32_ADC1_SMPR1);
     putreg32(ADC_SMPR_181p5 << ((HAL_ADC_TEMP_CHANNEL - 10u) * 3u),
@@ -439,9 +489,9 @@ static void hal_init_adc_() {
     */
     putreg32((2u << ADC_JSQR_JL_SHIFT) |
              ADC_JSQR_JEXTSEL(1u) | ADC_JSQR_JEXTEN_NONE |
-             ADC_JSQR_JSQ1(HAL_ADC_PHASE_A_I_CHANNEL) |
-             ADC_JSQR_JSQ2(HAL_ADC_PHASE_B_I_CHANNEL) |
-             ADC_JSQR_JSQ3(HAL_ADC_PHASE_C_I_CHANNEL),
+             ADC_JSQR_JSQ1(HAL_ADC_PHASE_A_CHANNEL) |
+             ADC_JSQR_JSQ2(HAL_ADC_PHASE_B_CHANNEL) |
+             ADC_JSQR_JSQ3(HAL_ADC_PHASE_C_CHANNEL),
              STM32_ADC1_JSQR);
 }
 
@@ -465,140 +515,6 @@ static void hal_init_dma_() {
     putreg32(DMA_CCR_EN | DMA_CCR_CIRC | DMA_CCR_MINC | DMA_CCR_PSIZE_16BITS |
              DMA_CCR_MSIZE_16BITS | DMA_CCR_PRILO,
              STM32_DMA1_CCR(DMACHAN_ADC1));
-}
-
-
-static uint16_t hal_read_drv8305_(uint8_t reg_addr) {
-    volatile uint16_t result;
-
-    /* Enable SPI and drive NSS low */
-    putreg16(getreg16(STM32_SPI3_CR1) | SPI_CR1_SPE, STM32_SPI3_CR1);
-    stm32_gpiowrite(GPIO_DRV_CS, 0u);
-
-    /* Wait a bit */
-    for (volatile uint32_t x = 8u; x != 0; x--);
-
-    /* Write address and read flag to the data register */
-    putreg16(0x8000u | ((reg_addr & 0xFu) << 11u), STM32_SPI3_DR);
-
-    /* Wait for TXE and RXNE to go high, and BSY to go low */
-    const uint16_t done_status = SPI_SR_TXE | SPI_SR_RXNE;
-    const uint16_t done_mask = SPI_SR_TXE | SPI_SR_RXNE | SPI_SR_BSY;
-    while ((getreg16(STM32_SPI3_SR) ^ done_status) & done_mask);
-
-    /* Collect the data */
-    result = getreg16(STM32_SPI3_DR);
-
-    /* Disable SPI and drive NSS high */
-    putreg16(getreg16(STM32_SPI3_CR1) & ~SPI_CR1_SPE, STM32_SPI3_CR1);
-    stm32_gpiowrite(GPIO_DRV_CS, 1u);
-
-    /* Ignore the first 5 bits of the result */
-    return (result & 0x7FFu);
-}
-
-
-static void hal_write_drv8305_(uint8_t reg_addr, uint16_t reg_val) {
-    volatile uint16_t __attribute__((unused)) result;
-
-    /* Enable SPI and drive NSS low */
-    putreg16(getreg16(STM32_SPI3_CR1) | SPI_CR1_SPE, STM32_SPI3_CR1);
-    stm32_gpiowrite(GPIO_DRV_CS, 0u);
-
-    /* Wait a bit */
-    for (volatile uint32_t x = 8u; x != 0; x--);
-
-    /* Write 16 bits to the data register */
-    putreg16(((reg_addr & 0xFu) << 11) | (reg_val & 0x7FFu), STM32_SPI3_DR);
-
-    /* Wait for TXE and RXNE to go high, and BSY to go low */
-    const uint16_t done_status = SPI_SR_TXE | SPI_SR_RXNE;
-    const uint16_t done_mask = SPI_SR_TXE | SPI_SR_RXNE | SPI_SR_BSY;
-    while ((getreg16(STM32_SPI3_SR) ^ done_status) & done_mask);
-
-    /* Collect the data */
-    result = getreg16(STM32_SPI3_DR);
-
-    /* Disable SPI and drive NSS high */
-    putreg16(getreg16(STM32_SPI3_CR1) & ~SPI_CR1_SPE, STM32_SPI3_CR1);
-    stm32_gpiowrite(GPIO_DRV_CS, 1u);
-}
-
-
-static void hal_init_drv8305_(void) {
-    /*
-    SPI device configuration. Refer to section 7.5.1 of:
-    "DRV8305 Three Phase Gate Driver With Current Shunt Amplifiers and Voltage
-    Regulator", doc SLVSCX2A
-
-    Clock is low when idle (CPOL=0); data is latched on the negative-going
-    clock edge (CPHA=1). Frequency must <= 10 MHz for the DRV8305.
-
-    Here, set f = PCLK / 4 (i.e. 9 MHz) and MSTR mode.
-    */
-    putreg16(SPI_CR1_FPCLCKd4 | SPI_CR1_MSTR | SPI_CR1_CPHA, STM32_SPI3_CR1);
-
-    /*
-    Set FRXTH to trigger RXNE when 16 bits have been received, DS to
-    1111 for 16-bit, and SSOE to enable the NSS pin.
-    */
-    putreg16(SPI_CR2_FRXTH | SPI_CR1_DS_16BIT | SPI_CR2_SSOE, STM32_SPI3_CR2);
-
-    /*
-    The command format is:
-    bit 15: R/nW
-    bit 14-11: ADDR
-    bit 10-0: DATA
-    */
-
-    /*
-    Configure the DRV8305 registers (values and rationale in drv8305.h).
-    Every register is read back, so a write that did not land resets the
-    board rather than running with the power-on defaults.
-    */
-    if (drv8305_write_settings(drv8305_miniquad_1_0_settings, hal_read_drv8305_,
-                               hal_write_drv8305_)) {
-        up_systemreset();
-    }
-
-    /*
-    Clear latched warnings and faults, keeping the IC_OP settings; reset if
-    any remain.
-    */
-    if (drv8305_clear_faults(drv8305_miniquad_1_0_settings, hal_read_drv8305_,
-                             hal_write_drv8305_, 16u)) {
-        up_systemreset();
-    }
-}
-
-
-static uint32_t hal_check_drv8305_(void) {
-    /*
-    SPI device configuration. Refer to section 7.5.1 of:
-    "DRV8305 Three Phase Gate Driver With Current Shunt Amplifiers and Voltage
-    Regulator", doc SLVSCX2A
-
-    Clock is low when idle (CPOL=0); data is latched on the negative-going
-    clock edge (CPHA=1). Frequency must <= 10 MHz for the DRV8305.
-
-    Here, set f = PCLK / 4 (i.e. 9 MHz) and MSTR mode.
-    */
-    putreg16(SPI_CR1_FPCLCKd4 | SPI_CR1_MSTR | SPI_CR1_CPHA, STM32_SPI3_CR1);
-
-    /*
-    Set FRXTH to trigger RXNE when 16 bits have been received, DS to
-    1111 for 16-bit, and SSOE to enable the NSS pin.
-    */
-    putreg16(SPI_CR2_FRXTH | SPI_CR1_DS_16BIT | SPI_CR2_SSOE, STM32_SPI3_CR2);
-
-    /*
-    The command format is:
-    bit 15: R/nW
-    bit 14-11: ADDR
-    bit 10-0: DATA
-    */
-
-    return drv8305_fault_status(hal_read_drv8305_);
 }
 
 
@@ -639,17 +555,17 @@ static void hal_run_calibration_() {
     */
     putreg32(ADC_OFR_OFFSETY((offset[0] + hal_adc_calibration_sample_round) >>
                              hal_adc_calibration_sample_count_log2) |
-             ADC_OFR_OFFSETY_CH(HAL_ADC_PHASE_A_I_CHANNEL) | ADC_OFR_OFFSETY_EN,
+             ADC_OFR_OFFSETY_CH(HAL_ADC_PHASE_A_CHANNEL) | ADC_OFR_OFFSETY_EN,
              STM32_ADC1_OFR1);
 
     putreg32(ADC_OFR_OFFSETY((offset[1] + hal_adc_calibration_sample_round) >>
                              hal_adc_calibration_sample_count_log2) |
-             ADC_OFR_OFFSETY_CH(HAL_ADC_PHASE_B_I_CHANNEL) | ADC_OFR_OFFSETY_EN,
+             ADC_OFR_OFFSETY_CH(HAL_ADC_PHASE_B_CHANNEL) | ADC_OFR_OFFSETY_EN,
              STM32_ADC1_OFR2);
 
     putreg32(ADC_OFR_OFFSETY((offset[2] + hal_adc_calibration_sample_round) >>
                              hal_adc_calibration_sample_count_log2) |
-             ADC_OFR_OFFSETY_CH(HAL_ADC_PHASE_C_I_CHANNEL) | ADC_OFR_OFFSETY_EN,
+             ADC_OFR_OFFSETY_CH(HAL_ADC_PHASE_C_CHANNEL) | ADC_OFR_OFFSETY_EN,
              STM32_ADC1_OFR3);
 
     /* Read VBUS and temperature */
@@ -667,12 +583,6 @@ static void hal_run_calibration_() {
 
 
 static bool hal_adc_periodic_() {
-    uint32_t status = hal_check_drv8305_();
-    if (status) {
-        stm32_gpiowrite(GPIO_EN_GATE, 0u);
-        fault_ = status;
-    }
-
     /* TS_CAL_1 is the temperature sensor reading at 30 deg C */
     static uint16_t ts_cal_1 = *((volatile uint16_t*)(0x1FFFF7B8));
     /* TS_CAL_2 is the temperature sensor reading at 110 deg C */
@@ -691,8 +601,12 @@ static bool hal_adc_periodic_() {
     the filter with the current value.
     */
     if (board_vbus_lsb_ > 0) {
-        board_vbus_lsb_ = (board_vbus_lsb_ * 63 +
-                           (adc_conversion_results_[0] << 7)) >> 6;
+        /*
+        8 ms time constant at 1 kHz (was 64 ms), so the regenerative braking
+        derating and the overvoltage trip see a rise in time to act.
+        */
+        board_vbus_lsb_ = (board_vbus_lsb_ * 7 +
+                           (adc_conversion_results_[0] << 7)) >> 3;
     } else {
         board_vbus_lsb_ = adc_conversion_results_[0] << 7;
     }
@@ -752,15 +666,6 @@ void hal_reset(void) {
     stm32_configgpio(GPIO_PWMB_ENABLED);
     stm32_configgpio(GPIO_PWMC_ENABLED);
 
-    /* Set up EN_GATE output and enable gate drive prior to calibration */
-    stm32_configgpio(GPIO_EN_GATE);
-    stm32_gpiowrite(GPIO_EN_GATE, 1u);
-
-    /* Wait for ~2 ms so the DRV8305 gate drive finishes starting up */
-    for (volatile uint32_t x = 144000u; x != 0; x--);
-
-    hal_init_drv8305_();
-
     /* Calibrate the current shunt sensor offsets */
     hal_run_calibration_();
 
@@ -778,9 +683,11 @@ void hal_reset(void) {
 
 
 static void hal_bridge_off_from_fault_(void) {
-    /* MOE off, then EN_GATE low so the DRV8305 turns every FET off */
+    /*
+    MOE off: the timer stops driving PA8-10, which is the same state as
+    GPIO_PWMx_DISABLED (inputs) that the board starts in.
+    */
     putreg32(0u, STM32_TIM1_BDTR);
-    stm32_gpiowrite(GPIO_EN_GATE, 0u);
 }
 
 
@@ -790,21 +697,12 @@ void hal_set_pwm_state(enum hal_pwm_state_t state) {
         return;
     } else if (state == pwm_state_) {
         /* No change -- ignore */
-    } else if (state == HAL_PWM_STATE_OFF) {
-        /*
-        Clear BDTR (MOE off) and drop EN_GATE, so the DRV8305 turns every
-        FET off and the motor coasts. (With MOE off alone, the 3-input mode
-        holds the low sides on.)
-        */
-        putreg32(0u, STM32_TIM1_BDTR);
-        stm32_gpiowrite(GPIO_EN_GATE, 0u);
-    } else if (state == HAL_PWM_STATE_LOW) {
+    } else if (state == HAL_PWM_STATE_OFF || state == HAL_PWM_STATE_LOW) {
         /* Clear BDTR to force all outputs low */
         putreg32(0u, STM32_TIM1_BDTR);
     } else if (state == HAL_PWM_STATE_RUNNING) {
-        /* Enable main timer output and gate drive */
+        /* Enable main timer output */
         putreg32(ATIM_BDTR_MOE, STM32_TIM1_BDTR);
-        stm32_gpiowrite(GPIO_EN_GATE, 1u);
     }
 
     pwm_state_ = state;

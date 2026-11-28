@@ -258,7 +258,7 @@
 
 /*
 Protection limits (see app/include/protection.h), from the S2740VC ratings in
-doc/S2740VC.html: 6-27 V recommended supply, 36 V absolute maximum; 60 A
+S2740VC.html: 6-27 V recommended supply, 36 V absolute maximum; 60 A
 recommended peak phase current, 82.5 A ADC full scale. Temperatures are the
 MCU's internal sensor.
 */

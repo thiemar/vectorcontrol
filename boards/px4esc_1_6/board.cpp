@@ -22,8 +22,8 @@ SOFTWARE.
 
 
 /*
-Note: this file is NOT built directly. Instead, it is conditionally included
-by hal.cpp
+Note: this file is NOT built directly. Instead, it is included by
+app/src/hal.cpp
 */
 
 #include <algorithm>

@@ -8,6 +8,8 @@
 
 #include "check.hpp"
 #include "drv8305.h"
+#include "boards/jcesc_1_0/drv8305_settings.h"
+#include "boards/miniquad_1_0/drv8305_settings.h"
 
 namespace {
 

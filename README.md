@@ -11,9 +11,21 @@ Sensorless vector control (FOC) firmware for UAVCAN ESCs, with a UAVCAN bootload
 | `miniquad_1_0` | STM32F302 (72 MHz), 31.25 kHz PWM | DRV8305 (3-input), EN_GATE | DRV8305 VDS and shunt |
 | `px4esc_1_6` | STM32F446 (180 MHz), 22.5 kHz PWM | DRV8302, EN_GATE | DRV8302 VDS (OC_ADJ) |
 
-Each board has a CMake file in `boards/<board>/board.cmake` (chip, configuration header,
-linker script, UAVCAN name and hardware version) and a configuration header
-`config_<board>.h`, which also holds the board's protection limits.
+Everything specific to a board is in `boards/<board>/`:
+
+| File | Contents |
+| --- | --- |
+| `board.cmake` | chip, CPU flags, UAVCAN name and hardware version |
+| `board.h` | configuration header, force-included into every firmware source: chip and clock settings, bootloader options, pins, motor defaults and the protection limits |
+| `board.cpp` | the board's half of the HAL (timers, ADC, gate driver), compiled as part of `app/src/hal.cpp` |
+| `app.ld` | the application's linker script |
+| `drv8305_settings.h` | DRV8305 register settings (JC-ESC and miniquad), also used by the host tests |
+| `openocd.cfg`, `<board>.launch` | OpenOCD configuration and, where there was one, an Eclipse debug launch |
+| `S2740VC.html` | the S2740VC's documentation, with its ratings |
+
+The bootloader's linker script (`bootloader/bootloader.ld`) is shared by every board, and
+`boards/host/` holds the configuration the host tests build against. To add a board, copy the
+directory of the closest one and add a configure and build preset to `CMakePresets.json`.
 
 ## Building & Testing
 

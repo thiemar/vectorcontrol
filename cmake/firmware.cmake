@@ -25,6 +25,14 @@ if(NOT VC_GIT_SHORT MATCHES "^[0-9a-fA-F]+$")
     set(VC_GIT_SHORT ffffffff)
 endif()
 
+# The board directory holds everything board-specific: board.h (the configuration header),
+# board.cpp (the board's half of the HAL, compiled as part of app/src/hal.cpp), app.ld (the
+# application's linker script), and the board's debug files. The bootloader's linker script is
+# shared by every board.
+set(VC_CONFIG_HEADER "${VC_BOARD_DIR}/board.h")
+set(VC_APP_LINKER_SCRIPT "${VC_BOARD_DIR}/app.ld")
+set(VC_BOOTLOADER_LINKER_SCRIPT "${VC_ROOT}/bootloader/bootloader.ld")
+
 set(VC_ARCH_INCLUDES "${VC_ROOT}/arch/include" "${VC_ROOT}/arch/src" "${VC_ROOT}/arch/src/chip")
 set(VC_UAVCAN_INCLUDES "${VC_ROOT}/libuavcan/include" "${VC_ROOT}/libuavcan/include/dsdlc_generated")
 
@@ -129,7 +137,7 @@ add_executable(app
 set(VC_APP_NAME "${VECTORCONTROL_BOARD}-app")
 set_target_properties(app PROPERTIES OUTPUT_NAME "${VC_APP_NAME}" SUFFIX .elf)
 vc_firmware_target(app "${VC_APP_OPT}")
-target_include_directories(app PRIVATE "${VC_ROOT}/app/include")
+target_include_directories(app PRIVATE "${VC_ROOT}/app/include" "${VC_BOARD_DIR}")
 target_compile_definitions(app PRIVATE ${VC_APP_DEFINES})
 target_link_libraries(app PRIVATE vc_core vc_uavcan)
 target_link_options(app PRIVATE ${VC_CPU_FLAGS} ${VC_APP_OPT} -T${VC_APP_LINKER_SCRIPT} -nostartfiles
