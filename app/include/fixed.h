@@ -60,35 +60,6 @@ SOFTWARE.
 #endif
 
 
-struct motor_state_t {
-    float angular_velocity_rad_per_s;
-    float angle_rad; /* 0 .. 2 * pi */
-    float i_dq_a[2];
-    float v_dq_v[2];
-};
-
-
-struct motor_params_t {
-    float rs_r; /* winding resistance in ohms */
-    float ls_h; /* winding inductance in ohms */
-    float phi_v_s_per_rad; /* speed constant in volt-seconds per radian */
-
-    /* Operating limits */
-    float max_current_a; /* RMS current limit in amps */
-    float max_voltage_v; /* RMS voltage limit in volts */
-    float accel_voltage_v; /* RMS initial open-loop voltage */
-
-    uint32_t num_poles; /* number of poles */
-};
-
-
-struct control_params_t {
-    float bandwidth_hz;
-    float gain;
-    float braking_frac;
-};
-
-
 inline void __attribute__((always_inline))
 sin_cos(
     float& sinx,
@@ -124,4 +95,28 @@ inline float __attribute__((always_inline)) __VSQRTF(float x) {
 #else
     return std::sqrt(x);
 #endif
+}
+
+
+/*
+atan2 to about 0.005 rad, for the rare paths (the rotor probe), not the
+control step.
+*/
+inline float fast_atan2(float y, float x) {
+    const float ax = std::abs(x), ay = std::abs(y);
+    const float mx = ax > ay ? ax : ay;
+    const float mn = ax > ay ? ay : ax;
+    if (mx == 0.0f) {
+        return 0.0f;
+    }
+    const float a = mn / mx;
+    const float s = a * a;
+    float r = ((-0.0464964749f * s + 0.15931422f) * s - 0.327622764f) * s * a + a;
+    if (ay > ax) {
+        r = float(M_PI / 2.0) - r;
+    }
+    if (x < 0.0f) {
+        r = float(M_PI) - r;
+    }
+    return y < 0.0f ? -r : r;
 }

@@ -1,0 +1,321 @@
+/*
+Copyright (C) 2014-2026 Thiemar Pty Ltd
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#pragma once
+
+#include <cstdint>
+#include "seqlock.h"
+#include "observer.h"
+#include "current_loop.h"
+#include "identifier.h"
+
+
+/*
+The motor control core: portable, run once per control period from the
+drive layer's interrupt (drive.h), with no hardware access. It owns the
+control state machine; the main loop (the supervisor, main.cpp) talks to it
+only through three seqlocks:
+
+    supervisor --control_params_t--> core   motor and control parameters,
+                                            taken when the motor is armed
+    supervisor --control_command_t-> core   throttle, arm, beep, derating,
+                                            gate driver faults (every step)
+    core --control_telemetry_t--> supervisor   state, estimates, faults
+
+Units. Voltages are line-to-line amplitude: |v| = Vbus is the edge of linear
+space-vector modulation (a Q15 duty input of 1.0 in svm.h). Currents are
+phase amplitude (amplitude-invariant Clarke transform). R, L and phi are in
+the same units, so the motor model is v = R i + L di/dt + w phi in the rotor
+frame, and real power is (sqrt(3) / 2) (v_d i_d + v_q i_q). The direction
+parameter mirrors the beta axis, so inside the core a positive throttle is
+always a positive electrical speed.
+
+States (control_state_t):
+
+    OFF       disarmed, bridge off, the rotor coasts
+    TRACK     bridge on at zero current, observer following the rotor
+              (disarmed on boards that cannot coast, esc_index enumeration,
+              the settling time after a probe, beeps)
+    PROBE     a few periods of zero vector: the current that builds up gives
+              the back-EMF vector, so the rotor's speed, direction and angle
+    IDENTIFY  measuring R and L (rotor at rest only)
+    RUN       voltage-mode throttle through the current loop, with a forced
+              start while the observer has not locked
+    STOP      braking to a low speed after a zero throttle or a timeout
+    BEEP      an open-loop tone with the rotor at rest (beeps while OFF)
+    FAULT     bridge off until the cause has gone and the motor is disarmed
+
+Arming (run = true while OFF or TRACK) takes the latest parameters, then
+probes the rotor: at rest it identifies R and L if asked and starts; turning,
+it initialises the observer from the probe, tracks it for
+CONTROL_SETTLE_S, then runs.
+*/
+
+enum control_state_t : uint8_t {
+    CONTROL_OFF = 0,
+    CONTROL_TRACK = 1,
+    CONTROL_PROBE = 2,
+    CONTROL_IDENTIFY = 3,
+    CONTROL_RUN = 4,
+    CONTROL_STOP = 5,
+    CONTROL_BEEP = 6,
+    CONTROL_FAULT = 7
+};
+
+
+/* Fault codes, reported in NodeStatus vendor_specific_status_code */
+#define CONTROL_FAULT_PHASE_OVERCURRENT 0x5001u  /* drive: a phase sample over the trip */
+#define CONTROL_FAULT_VBUS_OVERVOLTAGE 0x5002u   /* bus above the board's trip */
+#define CONTROL_FAULT_STALL 0x5003u              /* no observer lock within the start time */
+#define CONTROL_FAULT_IDENTIFY 0x5004u           /* R/L out of range, or no current in range */
+#define CONTROL_FAULT_TURNING 0x5005u            /* identification asked for a turning rotor */
+#define CONTROL_FAULT_PROBE 0x5006u              /* probe current over twice the limit in a period */
+/* Gate driver faults: drv8305.h (0x1000-0x3FFF), and 0x6001 for a DRV8302 FAULT */
+
+
+/* Board limits and timing, fixed at start-up */
+struct control_limits_t {
+    float t_s;                  /* control period */
+    float pwm_period_s;         /* PWM period: t_s is a whole number of these */
+    float vbus_trip_v;          /* bus above this latches a fault */
+    float vbus_min_v;           /* not armed below this */
+    bool can_coast;             /* the bridge can be switched off with the rotor free */
+    float probe_max_a;          /* a probe stops at this current */
+    float probe_still_a;        /* a probe current change below this: at rest */
+    struct identifier_limits_t identify;
+};
+
+
+/* Motor and control parameters (configuration.h), taken at each arm */
+struct control_params_t {
+    float rs_r;              /* used unless identify is set */
+    float ls_h;
+    float kv_rpm_per_v;      /* initial phi */
+    uint32_t num_poles;
+    float max_current_a;
+    float max_voltage_v;
+    float accel_voltage_v;   /* start-up current is accel_voltage_v / rs_r */
+    float bandwidth_hz;      /* outer loop; current loop 10x, observer 3x */
+    float gain;              /* voltage-mode gain, multiplies 1 / rs_r */
+    float braking_frac;      /* braking current limit / max_current_a */
+    bool reverse;            /* mirror the direction of rotation */
+    bool identify;           /* measure R and L at this arm */
+};
+
+
+/* From the supervisor, read every step */
+struct control_command_t {
+    float throttle;          /* -1 .. 1: fraction of min(max_voltage_v, Vbus) */
+    bool run;                /* armed: a non-zero throttle, not timed out */
+    bool track;              /* follow the rotor while disarmed (enumeration) */
+    uint32_t beep_count;     /* a change starts a beep */
+    float beep_frequency_hz;
+    float beep_duration_s;
+    float current_scale;     /* derating: motor and braking current limits */
+    float braking_scale;     /* derating: braking current limit only */
+    uint32_t external_fault; /* gate driver fault from the supervisor, 0 if none */
+};
+
+
+/* To the supervisor, written every step */
+struct control_telemetry_t {
+    uint32_t steps;               /* control steps since start */
+    enum control_state_t state;
+    bool bridge_on;
+    bool locked;                  /* the observer is tracking (not forced) */
+    bool stationary;              /* the rotor is at rest, as far as is known */
+    int8_t direction;             /* commanded rotation (core frame), 0 if none */
+    uint32_t fault;               /* latched fault code, 0 if none */
+    float omega_rad_per_s;        /* electrical, user frame (sign follows ctl_dir) */
+    float angle_rad;
+    float i_dq_a[2];
+    float v_dq_v[2];
+    float i_ref_a;
+    float vbus_v;
+    float phi_v_s_per_rad;
+    float power_w;                /* real power into the motor; negative regenerates */
+    uint32_t params_revision;     /* revision of the parameters in use */
+    uint32_t phi_locked_steps;    /* steps run locked since the last arm */
+    uint32_t identify_count;      /* successful identifications since start */
+    float identified_rs_r;
+    float identified_ls_h;
+};
+
+
+/* Constants derived from the parameters at each arm, and after identification */
+struct control_config_t {
+    float rs_r, ls_h, phi0_v_s_per_rad;
+    float accel_current_a, max_current_a, braking_current_a;
+    float max_voltage_v, accel_voltage_v;
+    float inv_r_gain;             /* gain / R */
+    float outer_lpf;              /* outer loop low-pass per step */
+    struct current_loop_config_t current;
+    struct observer_config_t observer;
+};
+
+
+/* Drive layer interface: one sample per control period */
+struct drive_sample_t {
+    float i_ab_a[2];       /* phase current at the sample instant */
+    float vbus_v;          /* bus voltage, lightly filtered */
+    uint32_t fault;        /* fault found by the drive at this sample, 0 if none */
+    bool bridge_ready;     /* the bridge has been on for the whole last period */
+};
+
+
+enum drive_bridge_t : uint8_t {
+    DRIVE_BRIDGE_OFF = 0,      /* outputs off; the rotor coasts where the board can */
+    DRIVE_BRIDGE_ON = 1,
+    DRIVE_BRIDGE_SHUTDOWN = 2  /* fault: off, and the gate driver disabled */
+};
+
+
+struct drive_output_t {
+    float v_ab_v[2];       /* voltage for the next period */
+    float i_ab_a[2];       /* expected current over it, for dead-time compensation */
+    enum drive_bridge_t bridge;
+};
+
+
+/* Tuning constants (electrical rad/s, seconds, volts, amps) */
+#define CONTROL_FORCE_RAD_PER_S float(2.0 * M_PI)  /* slowest forced advance */
+#define CONTROL_LOCK_EMF_V 0.4f     /* the observer takes over above this back-EMF */
+#define CONTROL_STALL_S 2.0f        /* forced start for longer: stall fault */
+#define CONTROL_STOP_TIMEOUT_S 3.0f /* braking for longer: coast */
+#define CONTROL_STOP_EMF_V 0.25f    /* and lets go below: braking (STOP, reversing) ends */
+#define CONTROL_SETTLE_S 0.01f      /* tracking after a probe before running */
+#define CONTROL_PROBE_STEPS 8u      /* longest probe, in control periods */
+#define CONTROL_PROBE_TRIES 3u      /* inconsistent probes before assuming rest */
+#define CONTROL_FAULT_HOLD_S 0.1f   /* a fault stays at least this long */
+
+
+class MotorControl {
+public:
+    void init(const struct control_limits_t& limits);
+
+    /* Control interrupt: one control period */
+    void step(const struct drive_sample_t& in, struct drive_output_t& out);
+
+    /* Main loop */
+    void set_params(const struct control_params_t& params, uint32_t revision);
+    void set_command(const struct control_command_t& command) {
+        command_.write(command);
+    }
+    struct control_telemetry_t telemetry(void) const {
+        return telemetry_.read();
+    }
+
+    /*
+    The constants for a set of parameters and R, L: what the core uses after
+    an arm. Public for the tests and the supervisor's checks.
+    */
+    static void derive(const struct control_params_t& params, float rs_r,
+                       float ls_h, const struct control_limits_t& limits,
+                       struct control_config_t& out);
+
+private:
+    struct params_message_t {
+        struct control_params_t params;
+        uint32_t revision;
+    };
+
+    enum probe_result_t : uint8_t {
+        PROBE_STILL = 0,
+        PROBE_TURNING,
+        PROBE_UNKNOWN        /* inconsistent: try again */
+    };
+
+    enum purpose_t : uint8_t {
+        PURPOSE_RUN = 0,     /* armed */
+        PURPOSE_TRACK,       /* tracking while disarmed */
+        PURPOSE_BEEP
+    };
+
+    void enter_(enum control_state_t state);
+    void enter_fault_(uint32_t code);
+    bool take_params_(void);
+    bool trusted_(void) const { return !params_.identify || identified_; }
+    void disarmed_step_(float vbus);
+    void begin_probe_(enum purpose_t purpose);
+    void probe_step_(const float i_ab[2], bool ready);
+    void probe_emf_(float out_e[2], uint32_t j, uint32_t k) const;
+    void probe_done_(enum probe_result_t result, float theta, float omega,
+                     float phi);
+    void begin_run_(void);
+    void foc_step_(const float i_ab[2], const float v_mean[2], float vbus,
+                   int direction, bool forced, bool adapt_phi, float i_ref,
+                   float audio_v, float out_v_ab[2], float out_i_ab[2]);
+    float run_reference_(float vbus);
+    void update_lock_(void);
+    bool slow_(void) const;
+    void audio_update_(void);
+    float audio_step_(void);
+    void write_telemetry_(float vbus);
+
+    struct control_limits_t limits_;
+    struct control_config_t config_;
+    struct control_params_t params_;
+    uint32_t params_revision_;
+
+    Seqlock<struct params_message_t> params_in_;
+    Seqlock<struct control_command_t> command_;
+    Seqlock<struct control_telemetry_t> telemetry_;
+    struct control_command_t cmd_;
+
+    RotorObserver observer_;
+    CurrentController current_;
+    MotorIdentifier identifier_;
+
+    enum control_state_t state_;
+    enum purpose_t purpose_;
+    uint32_t fault_;
+    uint32_t steps_;
+    uint32_t state_steps_;       /* steps in the present state */
+    uint32_t probe_holdoff_;     /* steps until another probe is allowed */
+    int8_t direction_;           /* +1, -1, or 0 (no direction: tracking) */
+    bool locked_;
+    bool stationary_;
+    bool identified_;            /* config_ R/L measured since the last arm */
+    bool have_params_;
+
+    float i_ref_a_;
+    float v_last_[2];            /* voltage output last step (core frame) */
+    float v_prev_[2];            /* and the step before */
+    float i_out_[2];             /* expected current output last step */
+
+    /* Probe: the start point and up to CONTROL_PROBE_STEPS samples */
+    float probe_i_[CONTROL_PROBE_STEPS + 1u][2];
+    uint32_t probe_count_;
+    uint32_t probe_tries_;       /* inconsistent probes in a row */
+
+    /* Audio (beeps): a square wave on v_q, or on v_d at rest */
+    uint32_t beep_count_seen_;
+    uint32_t audio_steps_;
+    float audio_phase_;
+    float audio_step_rad_;
+    float audio_v_;
+
+    uint32_t unlocked_steps_;
+    uint32_t phi_locked_steps_;
+    uint32_t identify_count_;
+    float identified_rs_r_, identified_ls_h_;
+};
