@@ -185,8 +185,20 @@ CONTROL_INLINE void MotorControl::finish(void) {
         case CONTROL_RUN:
             locked_ = locked;
             phi_locked_steps_ += locked ? 1u : 0u;
-            unlocked_steps_ = locked ? 0u : unlocked_steps_ + 1u;
             flight_steps_ = locked ? flight_steps_ + 1u : 0u;
+            /*
+            The stall count: up a step unlocked, down a step locked (to
+            zero), so a stall is more unlocked than locked for
+            CONTROL_STALL_S. A held rotor's estimate can cross the lock test
+            for milliseconds at a time, which must not start the count
+            again; a turning rotor the observer follows poorly (uncompensated
+            dead time at a low voltage) can drop out of the lock as briefly,
+            which must not end in a stall.
+            */
+            {
+                const uint32_t n = unlocked_steps_;
+                unlocked_steps_ = locked ? n - (n != 0u ? 1u : 0u) : n + 1u;
+            }
             i_ref_a_ = i_run;
             if (UNLIKELY(unlocked_steps_ > stall_steps_)) {
                 enter_fault_(CONTROL_FAULT_STALL);
@@ -357,12 +369,20 @@ CONTROL_INLINE bool MotorControl::slow_(void) const {
 
 /*
 Locked: the back-EMF, in the direction of rotation (either while tracking),
-is large enough for the observer to follow. The speed alone is no test: a
-held rotor's estimate wanders at a few tens of rad/s.
+is large enough for the observer to follow, both as the observer has it
+(w phi) and as the motor model measures it (the filtered q back-EMF, v - R i
+- L di/dt, in the direction of w). The estimate alone is no test: before
+the lock phi is the one from Kv, so it is a speed test, and with the rotor
+held the forced start's speed estimate is driven by the model's errors
+alone (an inductance above the measured one makes it run away to
+omega_max), while the measured back-EMF stays at what those errors leave,
+a fraction of the threshold.
 */
 CONTROL_INLINE bool MotorControl::lock_test_(void) const {
-    return observer_.emf() >
-           (locked_ ? CONTROL_STOP_EMF_V : CONTROL_LOCK_EMF_V);
+    const float threshold = locked_ ? CONTROL_STOP_EMF_V : CONTROL_LOCK_EMF_V;
+    const float e_q = observer_.e_dq_filtered()[1];
+    const float measured = observer_.omega() >= 0.0f ? e_q : -e_q;
+    return observer_.emf() > threshold && measured > threshold;
 }
 
 

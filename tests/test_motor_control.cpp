@@ -362,6 +362,73 @@ void a_held_rotor_stalls()
     CHECK(r.tel().fault == 0u);
 }
 
+// The bench S2740VC's motor as identified (0.162 ohm, 26.7 uH) at 2 V and 1 A from 8.88 V,
+// Kv left at 1000, at 0.1 throttle (the 1 V acceleration voltage); then the motor as given
+struct BenchCase {
+    double l_h, r_ohm, dead_time_s;
+    float max_current_a;
+};
+
+void bench_setup(Rig& r, const BenchCase& k)
+{
+    r.d.vbus_v = 8.88f;
+    r.m.r_ohm = 0.162;
+    r.m.l_h = 26.7e-6;
+    control_params_t p = test_params(r.m);
+    p.kv_rpm_per_v = 1000.0f;
+    p.num_poles = 14u;
+    p.max_voltage_v = 2.0f;
+    p.max_current_a = k.max_current_a;
+    r.d.core.set_params(p, 2u);
+    r.m.l_h = k.l_h;
+    r.m.r_ohm = k.r_ohm;
+    r.d.dead_time_s = k.dead_time_s;
+    r.d.compensate_dead_time = false;
+}
+
+void a_held_rotor_stalls_despite_model_errors()
+{
+    // Held, the forced start's speed estimate follows the model's errors alone, and the
+    // lock test once took it at its word (w phi): an inductance above the identified one ran
+    // it away to omega_max, locked within 0.02 s; a resistance above it, dead time or the
+    // full 40 A let it cross the test for milliseconds at a time, each lock starting the
+    // stall count again. The measured back-EMF stays well under the threshold.
+    const BenchCase cases[] = {
+        {35e-6, 0.162, 0.0, 1.0f},
+        {26.7e-6, 0.2, 0.0, 1.0f},
+        {26.7e-6, 0.162, 200e-9, 1.0f},
+        {26.7e-6, 0.162, 0.0, 40.0f},
+    };
+    for (const BenchCase& k : cases) {
+        Rig r;
+        bench_setup(r, k);
+        r.m.hold_speed = true;
+        r.m.omega_rad_per_s = 0.0;
+        r.arm(0.1f);
+        bool ever_locked = false;
+        for (int i = 0; i < int(2.1 / 32e-6) && r.tel().state != CONTROL_FAULT; i++) {
+            r.step();
+            ever_locked = ever_locked || r.tel().locked;
+        }
+        CHECK(r.tel().fault == CONTROL_FAULT_STALL);
+        CHECK(!ever_locked);
+    }
+}
+
+void a_poorly_followed_rotor_does_not_stall()
+{
+    // 200 ns of uncompensated dead time at 1 V: the observer follows the turning rotor
+    // poorly and drops out of the lock now and then, more locked than not, so no stall
+    Rig r;
+    bench_setup(r, {26.7e-6, 0.162, 200e-9, 1.0f});
+    r.m.phi_v_s_per_rad = 0.0017;
+    r.arm(0.1f);
+    r.run(3.0);
+    CHECK(r.tel().fault == 0u);
+    CHECK(r.tel().state == CONTROL_RUN);
+    CHECK(r.m.omega_rad_per_s > 500.0);
+}
+
 void bus_overvoltage_faults_at_once()
 {
     Rig r;
@@ -790,6 +857,8 @@ TEST_MAIN({
     zero_throttle_stops_and_coasts();
     a_disarmed_windmill_draws_no_current();
     a_held_rotor_stalls();
+    a_held_rotor_stalls_despite_model_errors();
+    a_poorly_followed_rotor_does_not_stall();
     bus_overvoltage_faults_at_once();
     drive_and_gate_driver_faults_latch();
     before_takeoff_limits_still_apply();

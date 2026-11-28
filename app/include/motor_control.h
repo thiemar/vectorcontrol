@@ -112,7 +112,7 @@ enum control_state_t : uint8_t {
 /* Fault codes, reported in NodeStatus vendor_specific_status_code */
 #define CONTROL_FAULT_PHASE_OVERCURRENT 0x5001u  /* drive: a phase sample over the trip */
 #define CONTROL_FAULT_VBUS_OVERVOLTAGE 0x5002u   /* bus above the board's trip */
-#define CONTROL_FAULT_STALL 0x5003u              /* no observer lock within the start time */
+#define CONTROL_FAULT_STALL 0x5003u              /* the observer mostly unlocked for the start time */
 #define CONTROL_FAULT_IDENTIFY 0x5004u           /* R/L out of range, or no current in range */
 #define CONTROL_FAULT_TURNING 0x5005u            /* identification asked for a turning rotor */
 #define CONTROL_FAULT_PROBE 0x5006u              /* probe current over twice the limit in a period */
@@ -282,7 +282,7 @@ struct drive_output_t {
 /* Tuning constants (electrical rad/s, seconds, volts, amps) */
 #define CONTROL_FORCE_RAD_PER_S float(2.0 * M_PI)  /* slowest forced advance */
 #define CONTROL_LOCK_EMF_V 0.4f     /* the observer takes over above this back-EMF */
-#define CONTROL_STALL_S 2.0f        /* forced start for longer: stall fault */
+#define CONTROL_STALL_S 2.0f        /* RUN unlocked this much more than locked: stall fault */
 #define CONTROL_STOP_TIMEOUT_S 3.0f /* braking for longer: coast */
 #define CONTROL_STOP_EMF_V 0.25f    /* and lets go below: braking (STOP, reversing) ends */
 #define CONTROL_SETTLE_S 0.01f      /* tracking after a probe before running */
@@ -459,7 +459,7 @@ private:
     uint32_t audio_turn_step_;
     float audio_v_;
 
-    uint32_t unlocked_steps_;
+    uint32_t unlocked_steps_;    /* the stall count: RUN steps unlocked less locked */
     uint32_t phi_locked_steps_;
     uint32_t flight_steps_;      /* RUN locked without a break, to takeoff */
     uint32_t flight_fault_;      /* telemetry flight_fault */
