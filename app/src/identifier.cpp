@@ -82,7 +82,7 @@ void MotorIdentifier::begin_test_(void) {
         const float f = limits_.start_frequency_hz /
                         float(1u << ac_index_);
         angle_step_ = float(2.0 * M_PI) * f * t_s_;
-        test_samples_ = std::max(ID_AC_MIN_SAMPLES,
+        test_samples_ = std::max<uint32_t>(ID_AC_MIN_SAMPLES,
                                  uint32_t(ID_AC_CYCLES / (f * t_s_)));
     } else {
         /* DC: along alpha, so no phase current is near zero */

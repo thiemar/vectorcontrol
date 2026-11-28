@@ -257,6 +257,28 @@ void catches_a_spinning_rotor()
     }
 }
 
+void a_slow_rotor_probe_finds_its_direction()
+{
+    // A slow rotor turns too little over a short probe for the direction to beat the current
+    // noise, and a wrong direction puts the angle half a turn out: the probe runs longer
+    for (double w : {250.0, -250.0, 400.0, -400.0}) {
+        for (uint32_t seed : {1u, 2u, 3u, 4u, 5u, 6u}) {
+            Rig r;
+            r.m.noise_state = seed * 2654435761u;
+            r.m.hold_speed = true;
+            r.m.omega_rad_per_s = w;
+            r.m.theta_rad = -1.0;
+            r.run(0.002);
+            r.arm(0.3f);
+            CHECK(r.run_until(CONTROL_TRACK, 0.01));
+            // The direction and the angle; the tracking that follows refines the speed
+            CHECK(double(r.tel().omega_rad_per_s) * w > 0.0);
+            CHECK_NEAR(r.tel().omega_rad_per_s, w, 0.4 * std::fabs(w));
+            CHECK(r.angle_error() < 0.1);
+        }
+    }
+}
+
 void zero_throttle_stops_and_coasts()
 {
     // Review issues 3 and 5: run off stops at once, and a stopped motor is not shorted
@@ -327,6 +349,8 @@ void a_held_rotor_stalls()
     r.arm(0.3f);
     CHECK(r.run_until(CONTROL_FAULT, 2.5));
     CHECK(r.tel().fault == CONTROL_FAULT_STALL);
+    // Found after the step's output (finish): the bridge goes off from the next step
+    r.step();
     CHECK(r.d.out.bridge == DRIVE_BRIDGE_SHUTDOWN);
     // Stays faulted while armed, clears once disarmed
     r.run(0.5);
@@ -374,8 +398,11 @@ void drive_and_gate_driver_faults_latch()
         r.run(0.2);
         r.c.external_fault = 0x1004u;
         r.command();
+        // The command is read after a step's output (finish): it acts on the next step
+        r.step();
         r.step();
         CHECK(r.tel().fault == 0x1004u);
+        CHECK(r.d.out.bridge == DRIVE_BRIDGE_SHUTDOWN);
         r.disarm();
         r.run(0.3);
         CHECK(r.tel().state == CONTROL_FAULT);   // the gate driver still reports it
@@ -566,6 +593,7 @@ TEST_MAIN({
     reverses_through_zero_speed();
     the_direction_parameter_mirrors_the_rotation();
     catches_a_spinning_rotor();
+    a_slow_rotor_probe_finds_its_direction();
     zero_throttle_stops_and_coasts();
     a_disarmed_windmill_draws_no_current();
     a_held_rotor_stalls();

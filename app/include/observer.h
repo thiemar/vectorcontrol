@@ -78,10 +78,11 @@ and nothing is left to an implicit delay term (the earlier firmware
 subtracted w T from the angle error, which was only right at no load:
 review issue 10).
 
-The update also gives sin and cos of the angle at the next sample, which the
-core uses to place the output voltage (theta_next + w (T/2 - P/2) is the
-middle of the period the output applies over) and the observer uses for the
-next sample's transform: one sin_cos per step.
+The update also gives the angle at the next sample, with its sin and cos,
+which the next update uses for its transforms (one sin_cos per update). The
+core runs the current loop at that predicted angle and updates the observer
+after the output is written (MotorControl::finish), so the update is off the
+path to the output.
 
 The flux linkage phi is adapted from e_q (review issue 16: the w L i_d term
 the earlier firmware left out is part of the stationary-frame model) while

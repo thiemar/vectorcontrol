@@ -42,12 +42,12 @@ only through three seqlocks:
     core --control_telemetry_t--> supervisor   state, estimates, faults
 
 Units. Voltages are line-to-line amplitude: |v| = Vbus is the edge of linear
-space-vector modulation (a Q15 duty input of 1.0 in svm.h). Currents are
-phase amplitude (amplitude-invariant Clarke transform). R, L and phi are in
-the same units, so the motor model is v = R i + L di/dt + w phi in the rotor
-frame, and real power is (sqrt(3) / 2) (v_d i_d + v_q i_q). The direction
-parameter mirrors the beta axis, so inside the core a positive throttle is
-always a positive electrical speed.
+space-vector modulation (svm.h). Currents are phase amplitude
+(amplitude-invariant Clarke transform). R, L and phi are in the same units,
+so the motor model is v = R i + L di/dt + w phi in the rotor frame, and real
+power is (sqrt(3) / 2) (v_d i_d + v_q i_q). The direction parameter mirrors
+the beta axis, so inside the core a positive throttle is always a positive
+electrical speed.
 
 States (control_state_t):
 
@@ -98,6 +98,8 @@ struct control_limits_t {
     float pwm_period_s;         /* PWM period: t_s is a whole number of these */
     float vbus_trip_v;          /* bus above this latches a fault */
     float vbus_min_v;           /* not armed below this */
+    float max_modulation;       /* largest |v| / Vbus the drive applies while
+                                   still sampling the currents */
     bool can_coast;             /* the bridge can be switched off with the rotor free */
     float probe_max_a;          /* a probe stops at this current */
     float probe_still_a;        /* a probe current change below this: at rest */
@@ -210,7 +212,9 @@ struct drive_output_t {
 #define CONTROL_STOP_TIMEOUT_S 3.0f /* braking for longer: coast */
 #define CONTROL_STOP_EMF_V 0.25f    /* and lets go below: braking (STOP, reversing) ends */
 #define CONTROL_SETTLE_S 0.01f      /* tracking after a probe before running */
-#define CONTROL_PROBE_STEPS 8u      /* longest probe, in control periods */
+#define CONTROL_PROBE_STEPS 8u      /* probe length, in control periods */
+#define CONTROL_PROBE_MAX_STEPS 32u /* and for a rotor too slow to show its direction in it */
+#define CONTROL_PROBE_TURN_RAD 0.15f /* rotation between the halves that shows it */
 #define CONTROL_PROBE_TRIES 3u      /* inconsistent probes before assuming rest */
 #define CONTROL_FAULT_HOLD_S 0.1f   /* a fault stays at least this long */
 
@@ -219,8 +223,16 @@ class MotorControl {
 public:
     void init(const struct control_limits_t& limits);
 
-    /* Control interrupt: one control period */
+    /*
+    Control interrupt, one control period in two parts. step: this sample's
+    output (the fault checks, the observer, the current loop), which the
+    drive writes before the next update event; finish, after the drive has
+    written it: the supervisor's command, the observer update, the outer
+    loop's current for the next step, the lock and stall checks and the
+    telemetry. Call finish after every step.
+    */
     void step(const struct drive_sample_t& in, struct drive_output_t& out);
+    void finish(void);
 
     /* Main loop */
     void set_params(const struct control_params_t& params, uint32_t revision);
@@ -268,9 +280,10 @@ private:
     void probe_done_(enum probe_result_t result, float theta, float omega,
                      float phi);
     void begin_run_(void);
-    void foc_step_(const float i_ab[2], const float v_mean[2], float vbus,
-                   int direction, bool forced, bool adapt_phi, float i_ref,
-                   float audio_v, float out_v_ab[2], float out_i_ab[2]);
+    void foc_output_(const float i_ab[2], float vbus, float i_ref,
+                     float audio_v, float out_v_ab[2], float out_i_ab[2]);
+    void observe_(const float i_ab[2], const float v_mean[2], int direction,
+                  bool forced, bool adapt_phi);
     float run_reference_(float vbus);
     void update_lock_(void);
     bool slow_(void) const;
@@ -305,14 +318,26 @@ private:
     bool identified_;            /* config_ R/L measured since the last arm */
     bool have_params_;
 
-    float i_ref_a_;
+    float i_ref_a_;              /* RUN: the current for the next step */
+    float vbus_v_;               /* this step's bus voltage, for finish */
+    float lead_s_;               /* sample to the middle of its output: 3T/2 - P/2 */
+    float v_weight_;             /* P / 2T: the last output's share of a period */
+
+    /* The observer update the step leaves to finish */
+    bool observe_pending_;
+    bool observe_forced_;
+    bool observe_phi_;
+    int8_t observe_direction_;
+    float observe_i_ab_[2];
+    float observe_v_ab_[2];
     float v_last_[2];            /* voltage output last step (core frame) */
     float v_prev_[2];            /* and the step before */
     float i_out_[2];             /* expected current output last step */
 
-    /* Probe: the start point and up to CONTROL_PROBE_STEPS samples */
-    float probe_i_[CONTROL_PROBE_STEPS + 1u][2];
+    /* Probe: the start point and up to CONTROL_PROBE_MAX_STEPS samples */
+    float probe_i_[CONTROL_PROBE_MAX_STEPS + 1u][2];
     uint32_t probe_count_;
+    uint32_t probe_length_;      /* CONTROL_PROBE_STEPS, or the longest */
     uint32_t probe_tries_;       /* inconsistent probes in a row */
 
     /* Audio (beeps): a square wave on v_q, or on v_d at rest */

@@ -453,16 +453,56 @@ sector 0, the parameters in sectors 1-2 and the application in sectors 3-7
                          GPIO_PORTD | GPIO_PIN2 | GPIO_OUTPUT_CLEAR)
 
 /************************************************************************************
- * Parameter estimation configuration
+ * Power stage (app/include/power_stage.h)
  ************************************************************************************/
 
-#define PE_TEST_CYCLES 64.0f
-#define PE_START_FREQ_HZ 2812.5f
-#define PE_MIN_V_V float(1.0/64.0)
-#define PE_START_V_V float(1.0/4.0)
-#define PE_MAX_V_V float(2.0/1.0)
-#define PE_MIN_I_A float(1.0/1.0)
-#define PE_MAX_I_A float(4.0)
+/* 22.5 kHz PWM, a control step every PWM period (44.4 us) */
+#define BOARD_PWM_FREQUENCY_HZ 22500u
+#define BOARD_CONTROL_DIV 1u
+
+/*
+Two 1 mOhm shunts (phases A and B) and the DRV8302's amplifiers at 10 V/V
+(GAIN low) about VREF / 2; 10.4k:660 divider. The amplifiers need 1.5 us to
+settle after a low side turns on.
+*/
+#define BOARD_ADC_VREF_V 3.3f
+#define BOARD_CURRENT_A_PER_V 100.0f
+#define BOARD_VBUS_V_PER_V float((10400.0 + 660.0) / 660.0)
+#define BOARD_ADC_PHASE_A_CHANNEL 13u
+#define BOARD_ADC_PHASE_B_CHANNEL 12u
+#define BOARD_ADC_VBUS_CHANNEL 11u
+#define BOARD_SHUNT_SETTLING_NS 1500u
+
+/* Complementary outputs: TIM1 inserts the dead time */
+#define BOARD_DEAD_TIME_NS 800u
+#define BOARD_DEAD_TIME_COMP_NS 800u
+#define BOARD_DEAD_TIME_BAND_A 0.5f
+
+/*
+TIM1 MOE off leaves the six DRV8302 inputs low (pulled down): every FET off,
+with EN_GATE still high. A shutdown also drops EN_GATE, which clears a
+latched DRV8302 fault; it switches again about 10 ms after EN_GATE rises
+(the DRV8302's start-up, not measured on this board).
+*/
+#define BOARD_CAN_COAST 1
+#define BOARD_GATE_WAKE_US 10000u
+#define BOARD_GATE_OFF_TO_COAST 0
+/* At power-up the earlier firmware gave the DRV8302 100 ms */
+#define BOARD_GATE_START_US 100000u
+
+/* DRV8302 overcurrent: OC_ADJ from DAC1 for 100 A through 1 mOhm */
+#define BOARD_OC_ADJ_V 0.1f
+
+/* Control core limits (motor_control.h) */
+#define BOARD_VBUS_MIN_V 6.0f
+#define BOARD_PROBE_MAX_A 20.0f
+#define BOARD_PROBE_STILL_A 0.5f
+#define BOARD_IDENTIFY_START_FREQUENCY_HZ 2812.5f
+#define BOARD_IDENTIFY_MIN_V float(1.0/64.0)
+#define BOARD_IDENTIFY_START_V float(1.0/4.0)
+#define BOARD_IDENTIFY_MAX_V 2.0f
+#define BOARD_IDENTIFY_MIN_I 1.0f
+#define BOARD_IDENTIFY_MAX_I 4.0f
 
 /*
 Protection limits (see app/include/protection.h). Placeholders until the
@@ -471,103 +511,14 @@ divider can measure and the DRV8302's 60 V maximum, and the regenerative
 braking limit starts at the bus voltage at boot as before. Overcurrent is
 the DRV8302's VDS protection (OC_ADJ).
 
-Temperature derating is off (a floor of 1), because this board's temperature
-reading is not a temperature yet: TEMP_SENS (PC0, ADC123_IN10) is an external
-sensor, converted with the STM32F3 internal sensor's calibration addresses,
-which the F446 does not have; and hal_adc_periodic_() only reads ADC3 while no
-conversion is complete, so the value stays at its first sample. Set a real
-derating once the sampling and the sensor's conversion are fixed and checked
-on hardware.
+Temperatures are the MCU's internal sensor (ADC1_IN18), like the other
+boards: TEMP_SENS (PC0) is an external sensor of unknown type, which the
+earlier firmware converted with the STM32F3 sensor's calibration addresses.
 */
 #define BOARD_VBUS_TRIP_V 50.0f
 #define BOARD_VBUS_REGEN_MAX_V 50.0f
 #define BOARD_TEMP_DERATE_START_DEGC 90.0f
 #define BOARD_TEMP_DERATE_END_DEGC 110.0f
-#define BOARD_TEMP_DERATE_FLOOR 1.0f
+#define BOARD_TEMP_DERATE_FLOOR 0.25f
 
-/************************************************************************************
- * Public Data
- ************************************************************************************/
-
-#ifndef __ASSEMBLY__
-
-#undef EXTERN
-#if defined(__cplusplus)
-#define EXTERN extern "C"
-extern "C"
-{
-#else
-#define EXTERN extern
-#endif
-
-/****************************************************************************
- * Public Functions
- ****************************************************************************/
-
-/************************************************************************************
- * Name: board_initialize
- *
- * Description:
- *   All STM32 architectures must provide the following entry point.  This entry point
- *   is called early in the initialization -- after all memory has been configured
- *   and mapped but before any devices have been initialized.
- *
- ************************************************************************************/
-
-inline static void board_initialize(void)
-{
-    putreg32(getreg32(STM32_RCC_APB1ENR) | RCC_APB1ENR_CAN1EN |
-             RCC_APB1ENR_DACEN,
-             STM32_RCC_APB1ENR);
-    putreg32(getreg32(STM32_RCC_APB2ENR) | RCC_APB2ENR_TIM1EN |
-             RCC_APB2ENR_ADC1EN | RCC_APB2ENR_ADC2EN | RCC_APB2ENR_ADC3EN,
-             STM32_RCC_APB2ENR);
-
-    putreg32(getreg32(STM32_RCC_APB1RSTR) | RCC_APB1RSTR_CAN1RST,
-             STM32_RCC_APB1RSTR);
-    putreg32(getreg32(STM32_RCC_APB1RSTR) & ~RCC_APB1RSTR_CAN1RST,
-             STM32_RCC_APB1RSTR);
-
-    stm32_configgpio(GPIO_CAN1_RX_2);
-    stm32_configgpio(GPIO_CAN1_TX_2);
-
-    /* Phase A, B and C PWM */
-    stm32_configgpio(GPIO_TIM1_CH1OUT_1);
-    stm32_configgpio(GPIO_TIM1_CH2OUT_1);
-    stm32_configgpio(GPIO_TIM1_CH3OUT_1);
-    stm32_configgpio(GPIO_TIM1_CH1N_1 | GPIO_SPEED_50MHz | GPIO_PUSHPULL);
-    stm32_configgpio(GPIO_TIM1_CH2N_1 | GPIO_SPEED_50MHz | GPIO_PUSHPULL);
-    stm32_configgpio(GPIO_TIM1_CH3N_1 | GPIO_SPEED_50MHz | GPIO_PUSHPULL);
-
-    /* Phase A, B, C voltage */
-    stm32_configgpio(GPIO_ADC1_IN0);
-    stm32_configgpio(GPIO_ADC2_IN1);
-    stm32_configgpio(GPIO_ADC3_IN2);
-
-    /* Phase A, B current; Vbus */
-    stm32_configgpio(GPIO_ADC1_IN13); /* PC3 = IA */
-    stm32_configgpio(GPIO_ADC2_IN12); /* PC2 = IB */
-    stm32_configgpio(GPIO_ADC3_IN11); /* PC1 = Vbus */
-
-    /* Temperature sensor */
-    stm32_configgpio(GPIO_ADC3_IN10); /* PC0 = Temp */
-
-    /* Inputs */
-    stm32_configgpio(GPIO_PWRGD);
-    stm32_configgpio(GPIO_OCTW);
-    stm32_configgpio(GPIO_FAULT);
-
-    /* Outputs */
-    stm32_configgpio(GPIO_OC_ADJ);
-    stm32_configgpio(GPIO_EN_GATE);
-    stm32_configgpio(GPIO_DC_CAL);
-    stm32_configgpio(GPIO_GAIN);
-}
-
-#undef EXTERN
-#if defined(__cplusplus)
-}
-#endif
-
-#endif /* __ASSEMBLY__ */
-
+/* board_init and the gate driver hooks (power_stage.h): board.cpp */

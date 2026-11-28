@@ -1,0 +1,176 @@
+# Architecture
+
+The firmware has three execution contexts: the control interrupt (the ADC's end of conversion,
+at the highest priority), the CAN receive interrupt, and the main loop. Everything that decides
+how the motor is driven runs in the control interrupt; everything that talks to the bus, the
+flash or the gate driver's SPI runs in the main loop. They share state only through seqlocks
+(`app/include/seqlock.h`).
+
+## Layers
+
+| Layer | Files | Hardware access |
+| --- | --- | --- |
+| Control core | `app/include/motor_control.h`, `app/src/motor_control.cpp`, with `observer.h` (rotor angle and speed), `current_loop.h` (d-q current controller), `identifier.h`/`identifier.cpp` (R and L), `svm.h` (modulator), `park.h`, `fixed.h` | none |
+| Supervisor | `supervisor.h`/`supervisor.cpp`, with `command.h` (throttle), `protection.h` (limits and derating), `configuration.h` (parameters) | none |
+| DroneCAN node | `node.h`/`node.cpp`, `app/dronecan/` (generated) | none |
+| Gate driver policy | `drv8305.h`/`drv8305.cpp`: the DRV8305's registers and `Drv8305Gate` (configure, poll, clear) over a read/write function pair | none |
+| Chip drive | `app/chip/<chip>/drive.cpp` (STM32F302, STM32F446) and `app/chip/drive_board.h` (shared by both): TIM1, the ADC, the control interrupt, the bridge and gate wake state | TIM1, ADC |
+| Board | `boards/<board>/board.h` (constants: pins, clocks, ratings, timing), `boards/<board>/board.cpp` (clocks and pins, and the gate driver hooks of `power_stage.h`) | GPIO, DAC, SPI |
+| System services | `hal.h`/`hal.cpp` (clock, cycle counter, watchdog, unique ID, parameter flash, fault stop), `can.h`/`can.cpp` (bxCAN, receive queue filled by interrupt), `boot.h`/`boot.cpp` (the µBL handoff) | the rest |
+| Start-up and main loop | `app/src/main.cpp` | none directly |
+
+Everything above the chip drive builds unchanged for the host tests, which run the core, the
+supervisor, the node and the gate driver policy against a simulated motor, bus and DRV8305
+(`tests/`). The chip drive is the only code that touches TIM1 or the ADC, and a board file only
+sets up pins and implements the gate driver hooks. No source file includes another `.cpp`.
+
+`power_stage.h` lists what a board provides: the constants the chip drive and core read (PWM
+frequency and control divider, shunt gain, ADC channels, dead time and its compensation, gate
+driver wake time, coast capability, probe and identification limits, protection limits) and
+four hooks: `board_gate_init`, `board_gate_enable`, `board_gate_poll` and `board_gate_clear`.
+
+## The control interrupt
+
+TIM1 counts centre-aligned. Its update event (UEV) comes every `BOARD_CONTROL_DIV` PWM periods,
+at the trough, and loads the compare values written in the last control step. The shunts are
+sampled once every PWM period near the peak, in the middle of the low-side window, at a point the
+last step chose from its duties. The sample point's compare registers are preloaded like the
+duties, so a sample always matches the duties in force (on the F302, OC4 and OC6 in PWM mode 2
+drive TRGO2, and one of the two is parked out of range: no polarity bit is flipped).
+
+Each interrupt:
+
+1. reads the phase currents (offset-corrected in hardware) and the bus voltage, and rebuilds the
+   phase whose low side had the shortest window from the other two (three shunts);
+2. checks the phase overcurrent trip where the board defines one, every sample, and switches
+   the bridge off at once if it trips;
+3. only if TIM1's update flag is set, so once per control period whatever the interrupt's run
+   time: runs `MotorControl::step`, applies its bridge request, runs the modulator with the
+   per-phase dead-time correction, and writes the duties and the next sample point;
+4. checks for an overrun (the update flag set again: the duties load a period late);
+5. runs `MotorControl::finish`.
+
+### The deadline path
+
+The duties must be written before the next UEV, `T - P/2` after the sample (`T` the control
+period, `P` the PWM period), less the conversion time. With one step per PWM period at
+31.25 kHz (JC-ESC, miniquad) that is about 14 µs, about 1000 cycles at 72 MHz. So the core's
+step is split:
+
+- `step` (before the duties): the fault checks, the state machine's output for this period,
+  and in RUN, TRACK and STOP the current loop at the observer's predicted angle for this sample,
+  with the output placed at the angle of the middle of the period it applies over
+  (`3T/2 - P/2` ahead).
+- `finish` (after the duties): the supervisor's command, the observer update with this sample,
+  the lock and stall checks, the outer loop's current for the next step, the state changes they
+  lead to, and the telemetry.
+
+The only difference from updating the observer first is that the output leaves out this
+sample's angle correction, a small fraction of the angle error. The outer loop reads the same
+observer state either way. A fault the drive reports, or a bus overvoltage, is acted on in the
+same step; a stall or a command change is acted on from the next one.
+
+Measured instruction counts per control step while running (QEMU, MPS2-AN386 Cortex-M4F,
+`-icount shift=0`, the firmware's compiler flags, a simulated motor at about 3200 rad/s, means
+over about 37,000 steps):
+
+| Board | Before (whole interrupt) | Now, to the duties | Now, whole interrupt |
+| --- | --- | --- | --- |
+| S2740VC (62.5 kHz PWM, a step every 2 periods) | 652 | about 470 | 953, and 45 at the sample between steps |
+| JC-ESC, miniquad (31.25 kHz, a step every period) | 653 | about 485 | 969 |
+| PX4ESC (F446, 180 MHz, 22.5 kHz) | | about 460 | 934 |
+
+The whole interrupt does more than before (per-phase dead time, decoupling and back-EMF
+feed-forward, the stationary-frame back-EMF model, the overcurrent trip on every board that
+needs it, telemetry through a seqlock), but the part the deadline depends on is about a quarter
+shorter than the earlier whole interrupt. Instructions are not cycles: from flash with two wait
+states and FPU-heavy 32-bit Thumb code, 1.3 to 1.6 cycles per instruction is a reasonable guess
+for the F302, which puts the duties at about 9 to 11 µs after the interrupt starts and the
+whole interrupt at about 60 to 65 % of the CPU with a step every period. The drive counts
+overruns and the longest interrupt (`drive_overruns`, `drive_cycles_max`); read them on a board.
+
+Outside RUN, TRACK and STOP the duties are the zero vector or the identifier's test voltage,
+and a few steps there can run past the deadline (the end of a probe or of an identification
+test, taking parameters at an arm): the last period's duties then stay for one more period,
+which those states allow for.
+
+## State between contexts
+
+| From | To | What | How |
+| --- | --- | --- | --- |
+| main loop | core | throttle, run, beeps, derating, external fault, tracking, park | `MotorControl::set_command` (seqlock), read in `finish` |
+| main loop | core | motor and control parameters with their revision | `MotorControl::set_params` (seqlock) |
+| core | main loop | state, fault, speed, angle, d-q current and voltage, power, phi, identification results | `MotorControl::telemetry` (seqlock), written in `finish` |
+| control interrupt | main loop | gate driver awake (a number per enable, 0 while off or waking) | `drive_gate_awake` |
+| CAN interrupt | main loop | received frames | the queue in `can.cpp` |
+
+Only the control interrupt writes the core's state, and the core owns its state machine (review
+issue 17): the main loop asks, through the command, and the core decides.
+
+## The bridge and the gate driver
+
+The core asks for the bridge `OFF`, `ON` or `SHUTDOWN` (a fault) each step. The chip drive
+(`drive_board.h`) switches TIM1's main output enable, and enables the gate driver when the bridge
+first comes on, counting `BOARD_GATE_WAKE_US` before a sample is marked `bridge_ready`.
+`SHUTDOWN` also disables the gate driver, and so does `OFF` on boards where that is what lets the
+motor coast (`BOARD_GATE_OFF_TO_COAST`). A board that cannot coast (the JC-ESC: no EN_GATE, and
+three-input drivers that pull the low sides on) tracks the rotor at zero current while disarmed
+instead of switching off.
+
+The gate driver's status is polled by the main loop each millisecond (`board_gate_poll`), never
+from an interrupt, and only while the driver is awake. Faults latch and reach the core as an
+external fault; warnings only set the node's health to WARNING. The DRV8305 is configured again
+after every wake, in case it lost its settings while EN_GATE was low, and a configuration that
+does not read back is reported as a fault (and written again when the fault is cleared, or at
+the next wake) rather than retried in a loop at boot (review issue 18). Once the core has held its fault for `CONTROL_FAULT_HOLD_S` and the motor is
+disarmed, the supervisor asks the gate driver to clear its latched faults, at most every 100 ms.
+
+## Parameters
+
+Parameter changes over DroneCAN (`param.GetSet`, by name or index) apply without a restart:
+
+- `esc_index`, `int_status`, `int_ext_status`, `id_ext_status`: at once (the node reads them
+  as it sends).
+- The motor and control parameters (`mot_*`, `ctl_*`), which change how the motor is
+  characterised or how it responds: the supervisor passes each new revision to the core, which
+  takes it at the next arm, so a running motor keeps the parameters it was armed with. While
+  disarmed with the bridge off it takes them at once, so the disarmed behaviour (tracking on a
+  board that cannot coast, beeps) follows them too.
+- `mot_ident = 1`: R and L are measured at the next arm, if the rotor is at rest (a turning
+  rotor is refused with a fault), then written to `mot_rs` and `mot_ls`, `mot_ident` is cleared
+  and the parameters are saved.
+- The flux linkage the observer settles on becomes `mot_kv` at disarm, after at least a second
+  of running locked; it applies from the next arm and is saved with the next save.
+
+A save or erase (`param.ExecuteOpcode`) waits until the motor is disarmed and the bridge is off,
+parking a board that cannot coast, because erasing a flash page stalls the flash-resident
+control interrupt (review issue 19).
+
+## Review issues
+
+| Issue | Where it is resolved |
+| --- | --- |
+| 1, 2, 3, 4, 5, 6 | fixed before this rework (PR #24's earlier commits), and kept |
+| 7. Reverse | the core carries the throttle's sign as a direction: forced starts, the observer's speed limit and the angle error's sign follow it, and a reversal brakes through zero (`run_reference_`, `RotorObserver::update`) |
+| 8. Kv | `mot_kv` sets the initial phi; the learned phi becomes `mot_kv` at disarm |
+| 9. Identification | only on request (`mot_ident`), results persisted, refused while the rotor turns, drive and gate faults stop it like any other state; the current sense offsets are measured at start-up with the bridge off |
+| 10. Delay compensation | the observer's back-EMF model uses the mean voltage applied between samples, transformed at the angle of the middle of the interval; the output is placed `3T/2 - P/2` ahead |
+| 11. Rate depends on run time; CC4P | one step per update event (update flag), the sample point through preloaded compare registers (TRGO2 on the F302), no polarity flips |
+| 12. CAN receive | sfwa-dronecan replaced the old stack (PR #24); the receive FIFO is drained by interrupt into a queue (`can.cpp`) |
+| 13. Decoupling, feed-forward, audio | `current_loop.h` |
+| 14. Dead time | per phase, from the expected phase current, ramped through zero (`svm.h`) |
+| 15. Power and rating | telemetry reports real power; the rating percentage is clamped to its field |
+| 16. phi | adapted from the stationary-frame model, which includes the omega L i_d term |
+| 17. ISR/main races | the core owns the state machine; seqlocks between contexts |
+| 18. DRV8305 | warnings separate from faults, a defined clear path, polling in the main loop, no boot loop |
+| 19. Flash writes | only with the bridge off; GetSet by index too |
+| 20. Comments, calibration | 4096 offset samples per channel (the accumulator has room), comments rewritten with the code |
+| Architecture | one chip drive per chip family, a DRV8305 driver, per-board constants and hooks, no included `.cpp`, host tests for the core, supervisor, node and gate driver policy |
+
+## Not verified on hardware
+
+Nothing in this rework has run on a board. In particular: the F302's TRGO2 trigger from OC4/OC6
+with their outputs disabled, the F446's temperature conversion alongside the triple injected
+mode, the DRV8305's settings surviving EN_GATE (they are rewritten after each wake regardless),
+the gate driver wake times assumed for the miniquad and the PX4ESC, the S2740VC's dead time, and
+the cycle counts above.

@@ -253,7 +253,7 @@ void Supervisor::update_esc_state_(const struct supervisor_input_t& in) {
     const float omega = configuration_->get_param_value_by_index(
         PARAM_CONTROL_DIRECTION) != 0.0f ? -tel_.omega_rad_per_s :
                                            tel_.omega_rad_per_s;
-    ticks = std::min(ticks, 100u);
+    ticks = std::min<uint32_t>(ticks, 100u);
     while (ticks--) {
         esc_.enumeration_velocity_rad_per_s +=
             (omega - esc_.enumeration_velocity_rad_per_s) *

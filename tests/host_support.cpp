@@ -1,16 +1,10 @@
-// Host stand-ins for the firmware's parameter flash and assertion handler.
+// Host stand-in for the firmware's parameter flash.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #include "configuration.h"
 #include "host_support.h"
-
-void __esc_assert_func(const char* file, int line, const char* func, const char* failedexpr)
-{
-    std::fprintf(stderr, "esc_assert failed: %s:%d: %s: %s\n", file, line, func, failedexpr);
-    std::abort();
-}
 
 namespace vectorcontrol::test {
 

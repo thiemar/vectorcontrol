@@ -93,3 +93,81 @@ struct drv8305_status_t drv8305_clear_faults(
           uint16_t((settings.ic_op | DRV8305_CLR_FLTS) & 0x7FFu));
     return drv8305_read_status(read);
 }
+
+
+void Drv8305Gate::write_settings_(void) {
+    configured_ = drv8305_write_settings(settings_, read_, write_) == 0u;
+}
+
+
+/* A reading counts only if the gate stayed awake through it */
+void Drv8305Gate::take_(const struct drv8305_status_t& status,
+                        uint32_t awake) {
+    if (awake_() != awake) {
+        return;
+    }
+    if (status.fault && !fault_) {
+        fault_ = status.fault;
+    }
+    warning_ = status.warning;
+}
+
+
+void Drv8305Gate::configure(void) {
+    const uint32_t awake = awake_();
+    awake_seen_ = awake;
+    write_settings_();
+    fault_ = 0u;
+    if (configured_) {
+        /* Clear what power-up latched (an undervoltage, typically) */
+        take_(drv8305_clear_faults(settings_, read_, write_), awake);
+    }
+}
+
+
+void Drv8305Gate::poll(struct gate_status_t& out) {
+    const uint32_t awake = awake_();
+    if (awake) {
+        if (awake != awake_seen_) {
+            /*
+            Woken again: the settings may be gone, and what latched while
+            it started up (the charge pump coming up) is not a fault of the
+            bridge. A fault still present latches again at once.
+            */
+            awake_seen_ = awake;
+            write_settings_();
+            if (configured_) {
+                take_(drv8305_clear_faults(settings_, read_, write_), awake);
+            }
+        } else {
+            take_(drv8305_read_status(read_), awake);
+        }
+    }
+    if (!configured_ && !fault_) {
+        fault_ = BOARD_FAULT_GATE_CONFIG;
+    }
+    out.fault = fault_;
+    out.warning = warning_;
+}
+
+
+void Drv8305Gate::clear(void) {
+    const uint32_t awake = awake_();
+    if (!awake) {
+        /*
+        Disabled, so out of reach: the first poll after the next wake
+        clears the DRV8305's latch and reads it again (the DRV8305 holds
+        its outputs off while a fault lasts)
+        */
+        fault_ = 0u;
+        return;
+    }
+    if (!configured_) {
+        write_settings_();
+    }
+    fault_ = 0u;
+    if (configured_) {
+        take_(drv8305_clear_faults(settings_, read_, write_), awake);
+    }
+}
+

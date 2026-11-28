@@ -18,9 +18,9 @@ Everything specific to a board is in `boards/<board>/`:
 | File | Contents |
 | --- | --- |
 | `board.cmake` | chip and CPU flags |
-| `board.h` | configuration header, force-included into every firmware source: chip and clock settings, pins, parameter flash, motor defaults and the protection limits |
+| `board.h` | configuration header, force-included into every firmware source: chip and clock settings, pins, parameter flash, motor defaults, the power stage's constants (`app/include/power_stage.h`) and the protection limits |
 | `mubl/board.h`, `mubl/board.mk` | the µBL board file: DroneCAN name, board ID, hardware version, CAN pins, pins held while the bootloader runs, and the flash and RAM layout that the application's linker script (`cmake/memory.ld.S`) takes too |
-| `board.cpp` | the board's half of the HAL (timers, ADC, gate driver), compiled as part of `app/src/hal.cpp` |
+| `board.cpp` | clocks and pins, and the gate driver hooks the chip drive and main loop call (`power_stage.h`); the timer, ADC and control interrupt are the chip's (`app/chip/<chip>/drive.cpp`) |
 | `app.ld` | the application's linker script (its memory regions come from `mubl/board.h`) |
 | `drv8305_settings.h` | DRV8305 register settings (JC-ESC and miniquad), also used by the host tests |
 | `openocd.cfg`, `<board>.launch` | OpenOCD configuration and, where there was one, an Eclipse debug launch |
@@ -86,7 +86,10 @@ After linking, the build fails if the application uses double-precision arithmet
 (`tools/check_float_only.py`) or if a fault vector does not reach the handler that switches
 the bridge off (`tools/check_fault_vectors.py`).
 
-The portable code (`app/src/{command,configuration,control,controller,drv8305,estimator,node,protection}.cpp`
+How the code is layered, how the control interrupt is timed, and how each review issue was
+resolved: [`doc/architecture.md`](doc/architecture.md).
+
+The portable code (`app/src/{command,configuration,drv8305,identifier,motor_control,node,protection,supervisor}.cpp`
 and `app/dronecan/`) builds unchanged for the host tests and every board. `tests/test_node.cpp`
 runs the ESC's DroneCAN node against a second sfwa-dronecan node on a simulated bus, and
 `tests/test_configuration.cpp` checks that parameters saved by earlier firmware still load.
@@ -94,8 +97,7 @@ runs the ESC's DroneCAN node against a second sfwa-dronecan node on a simulated 
 `app/dronecan/` is generated; to change the types, edit `tools/gen_dronecan.sh` and run it with
 a checkout of sfwa-dronecan (it was last run with commit 986e84f). The tests are in `tests/`, one
 executable each, using the small harness in `tests/check.hpp`; `tests/motor_sim.hpp` runs the
-firmware's control step against a permanent-magnet motor model with the HAL's one-period
-output delay.
+control core against a permanent-magnet motor model with the drive's sample and output timing.
 
 ## Behaviour worth knowing
 
@@ -113,18 +115,28 @@ output delay.
 - **Firmware update and restart.** BeginFirmwareUpdate and RestartNode are accepted only while
   the motor is stopped. For an update, the application hands the server and file path to µBL
   and resets; µBL fetches the image at once.
-- **Zero throttle stops.** A RawCommand value of 0 spins the motor down at once. A missing
-  command does the same after 500 ms.
-- **Stopped.** With no fault, the current loop keeps regulating the motor current to zero, so a
-  windmilling or hand-spun rotor is not short-circuited through the FETs.
-- **Faults.** A latched fault (driver fault, S2740VC phase overcurrent, bus overvoltage)
-  switches the bridge off and keeps it off until reset. A HardFault or any other unhandled
-  exception clears TIM1 MOE, drops EN_GATE where the board has it, and waits for the
-  independent watchdog (about 0.5 s), which the main loop kicks.
-- **Derating.** Braking current derates from the lower of the boot bus voltage and the board's
-  `BOARD_VBUS_REGEN_MAX_V`, reaching zero 10 % higher, in VOLTAGE mode and while stopping.
-  The current limits derate with the MCU temperature between `BOARD_TEMP_DERATE_START_DEGC`
-  and `BOARD_TEMP_DERATE_END_DEGC`.
+- **Arming.** An arm first probes the rotor (the zero vector for a few periods): a turning
+  rotor is picked up where it is, in either direction, and one at rest gets a forced start.
+  Negative throttle runs the motor the other way, braking through zero first.
+- **Zero throttle stops.** A RawCommand value of 0 brakes the motor at once, gently and
+  within the braking limit, until it is too slow to brake further; a missing command does the
+  same after 500 ms. The bridge then switches off so the rotor coasts; on the JC-ESC, which
+  cannot coast, the current loop holds zero current instead, so a windmilling rotor is not
+  short-circuited through the FETs.
+- **Parameters.** `mot_*` and `ctl_*` changes apply at the next arm (at once while
+  disarmed); the node's own parameters apply at once. `mot_ident = 1` measures R and L at the
+  next arm, with the rotor at rest, and saves them. Saves wait for the bridge to be off. See
+  [`doc/architecture.md`](doc/architecture.md#parameters).
+- **Faults.** A fault (drive or gate driver fault, phase overcurrent where the board checks it
+  in software, bus overvoltage, a stall, a failed identification) switches the bridge and the
+  gate driver off. It clears once it has been held for 0.1 s, the motor is disarmed and the
+  cause has gone; the supervisor then also clears the gate driver's latch. A HardFault or any
+  other unhandled exception clears TIM1 MOE, drops EN_GATE where the board has it, and waits
+  for the independent watchdog (about 0.5 s), which the main loop kicks.
+- **Derating.** Braking current derates from the lower of the resting bus voltage (taken
+  while disarmed) and the board's `BOARD_VBUS_REGEN_MAX_V`, reaching zero 10 % higher. The
+  current limits derate with the MCU temperature between `BOARD_TEMP_DERATE_START_DEGC` and
+  `BOARD_TEMP_DERATE_END_DEGC`.
 
 ## License
 

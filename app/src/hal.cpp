@@ -1,5 +1,5 @@
 /*
-Copyright (C) 2014-2015 Thiemar Pty Ltd
+Copyright (C) 2014-2026 Thiemar Pty Ltd
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -20,84 +20,85 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
-#include <cstdlib>
+
 #include <cstdint>
-#include <cassert>
 #include <cstring>
 #include <stm32.h>
-
 #include <irq.h>
 #include <up_progmem.h>
 #include "hal.h"
 #include "can.h"
-#include "svm.h"
-#include "perf.h"
-#include "protection.h"
+#include "drive.h"
+#include "power_stage.h"
 #include "configuration.h"
 
 
-/* Hardware states */
-static volatile enum hal_pwm_state_t pwm_state_;
+static volatile uint32_t time_ms_;
 
 
-/* Low-frequency (SysTick) control task callback */
-static volatile hal_callback_t low_frequency_task_;
-/* High-frequency (ADC update) control task callback */
-static volatile hal_control_callback_t high_frequency_task_;
-
-
-/* ADC measurements */
-static volatile float vbus_v_;
-static volatile float temp_degc_;
-
-
-/* If true, phases A and B are swapped to reverse the directon of the motor */
-static volatile bool phase_reverse_;
-
-
-/* If fault is true, there's been a hardware issue */
-static volatile uint32_t fault_;
-
-
-static void hal_init_sys_();
-static void hal_init_tim_();
-static void hal_init_adc_();
-static void hal_run_calibration_();
-static bool hal_adc_periodic_();
 /*
-Board-specific gate drive shutdown, safe to call from a fault handler with
-interrupts disabled: clears TIM1 MOE and, where the board has one, drops
-EN_GATE so the bridge coasts.
+Every fault handler ends here (app_vectors.c): the bridge off, then wait
+for the watchdog to reset the chip.
 */
-static void hal_bridge_off_from_fault_(void);
-
-
-extern "C" void
-__attribute__((noreturn))
-hal_fault_stop(void) {
+extern "C" void __attribute__((noreturn)) hal_fault_stop(void) {
     irqdisable();
-    hal_bridge_off_from_fault_();
-    pwm_state_ = HAL_PWM_STATE_OFF;
-
-    /* Wait here; the independent watchdog resets the chip. */
+    drive_emergency_off();
     while (1);
 }
 
 
-void
-__attribute__((noreturn))
-__esc_assert_func (
-    const char __attribute__((unused)) *file,
-    int __attribute__((unused)) line,
-    const char __attribute__((unused)) *func,
-    const char __attribute__((unused)) *failedexpr
-) {
-    hal_fault_stop();
+/* The arch layer's SysTick hook, unused: the vector is stm32_systick below */
+extern "C" void sched_process_timer(void) {
 }
 
 
-extern "C" void sched_process_timer(void) {
-    /* Dummy function */
+/*
+SysTick, at CONFIG_USEC_PER_TICK (1 ms): the clock and nothing else. It used
+to run the gate driver's SPI polling and the ADC housekeeping as well
+(review issue 18); those are the main loop's now.
+*/
+extern "C" void stm32_systick(void) {
+    time_ms_ = time_ms_ + 1u;
+}
+
+
+uint32_t hal_time_ms(void) {
+    return time_ms_;
+}
+
+
+void hal_init(uint32_t can_bitrate) {
+    up_cxxinitialize();
+    board_init();
+
+    /* The cycle counter, for the drive's interrupt timing */
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+
+    /*
+    CAN at the bit rate the bootloader detected (main.cpp, boot.h); the
+    bootloader reset the peripheral, and board_init enabled its clock and
+    pins.
+    */
+    (void)can_init((int)can_bitrate);
+
+    time_ms_ = 0u;
+    up_timer_initialize();
+    irqenable();
+}
+
+
+void hal_unique_id(uint8_t out[16]) {
+    /* Reference manuals: unique device ID register (96 bits) */
+#if defined(CONFIG_STM32_STM32F446)
+    const uint8_t* uid = (const uint8_t*)0x1FFF7A10u;
+#else
+    const uint8_t* uid = (const uint8_t*)0x1FFFF7ACu;
+#endif
+    for (size_t i = 0; i < 16u; i++) {
+        out[i] = i < 12u ? uid[i] : 0u;
+    }
 }
 
 
@@ -135,43 +136,18 @@ void hal_watchdog_kick(void) {
 }
 
 
-extern "C" void stm32_systick(void) {
-    /*
-    Get the latest bus voltage or temperature, depending on what was requested
-    */
-    hal_adc_periodic_();
-
-    /* Run the user task, if defined */
-    if (low_frequency_task_) {
-        low_frequency_task_();
-    }
-}
-
-
-static void hal_init_sys_() {
-    /* Enable DWT count-down */
-    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-    DWT->CYCCNT = 0;
-    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
-}
-
-
-void hal_get_unique_id(uint8_t out[16]) {
-    /* Reference manuals: unique device ID register (96 bits) */
-#if defined(CONFIG_STM32_STM32F446)
-    const uint8_t* uid = (const uint8_t*)0x1FFF7A10u;
-#else
-    const uint8_t* uid = (const uint8_t*)0x1FFFF7ACu;
-#endif
-    for (size_t i = 0; i < 16u; i++) {
-        out[i] = i < 12u ? uid[i] : 0u;
-    }
+void hal_restart(void) {
+    drive_emergency_off();
+    up_systemreset();
+    while (1);
 }
 
 
 /*
 Parameter storage (configuration.h): the flash at FLASH_PARAM_ADDRESS, outside
-the region the bootloader writes (boards/<board>/mubl/board.h).
+the region the bootloader writes (boards/<board>/mubl/board.h). The
+supervisor only asks for a write with the bridge off (review issue 19):
+erasing stalls every fetch from flash, the control interrupt's included.
 */
 const void* configuration_storage(void) {
     return (const void*)FLASH_PARAM_ADDRESS;
@@ -185,53 +161,5 @@ void configuration_storage_write(const void* data, size_t size) {
     hal_watchdog_kick();
     up_progmem_erasepage(page);
     up_progmem_write((size_t)FLASH_PARAM_ADDRESS, data, size);
+    hal_watchdog_kick();
 }
-
-
-float hal_get_temperature_degc(void) {
-    return temp_degc_;
-}
-
-
-bool hal_get_fault(void) {
-    return bool(fault_);
-}
-
-
-uint32_t hal_get_fault_detail(void) {
-    return fault_;
-}
-
-
-void hal_set_low_frequency_callback(hal_callback_t callback) {
-    esc_assert(!callback || !low_frequency_task_);
-    low_frequency_task_ = callback;
-}
-
-
-void hal_set_high_frequency_callback(hal_control_callback_t callback) {
-    esc_assert(!callback || !high_frequency_task_);
-    high_frequency_task_ = callback;
-}
-
-
-void hal_set_pwm_reverse(bool reverse) {
-    if (pwm_state_ != HAL_PWM_STATE_RUNNING) {
-        phase_reverse_ = reverse;
-    }
-}
-
-
-void hal_restart(void) {
-    hal_set_pwm_state(HAL_PWM_STATE_LOW);
-    up_systemreset();
-}
-
-
-/*
-The board's half of the HAL: pins, timers, ADC and gate driver, from
-boards/<board>/board.cpp (that directory is on the include path). It is
-compiled here, as part of this translation unit, because it uses the static
-state and helpers above.
-*/
-#include "board.cpp"

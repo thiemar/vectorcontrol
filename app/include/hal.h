@@ -1,5 +1,5 @@
 /*
-Copyright (C) 2014-2015 Thiemar Pty Ltd
+Copyright (C) 2014-2026 Thiemar Pty Ltd
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -20,57 +20,45 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
+
 #pragma once
 
-#include "fixed.h"
+#include <cstddef>
+#include <cstdint>
 
 
-enum hal_status_t {
-    HAL_STATUS_OK = 0,
-    HAL_STATUS_ERROR = 1
-};
+/*
+System services for the main loop, the same on every board: start-up, the
+millisecond clock, the cycle counter, the unique ID, the watchdog and
+restarts; and the parameter storage (configuration.h). The power stage is
+the chip drive's (drive.h) and the board's (power_stage.h).
+*/
 
 
-enum hal_pwm_state_t {
-	HAL_PWM_STATE_OFF = 0,
-	HAL_PWM_STATE_LOW = 1,
-	HAL_PWM_STATE_RUNNING = 2
-};
+/*
+Clocks and pins (board_init), the cycle counter, the millisecond clock, and
+CAN at `can_bitrate` with its receive interrupts (can.h). Interrupts are
+enabled on return.
+*/
+void hal_init(uint32_t can_bitrate);
 
+/* Milliseconds since hal_init (SysTick), wrapping */
+uint32_t hal_time_ms(void);
 
-typedef void (*hal_callback_t)(void);
-/* Called with output Vab, last output Vab, last Iab, and Vbus */
-typedef void (*hal_control_callback_t)(float*, const float*,
-                                       const float*, float);
-typedef void (*hal_pwm_callback_t)(uint32_t, uint32_t);
+/* Core clock cycles (DWT CYCCNT), wrapping */
+static inline uint32_t hal_cycles(void) {
+    return *(volatile const uint32_t*)0xE0001004u;
+}
 
-
-extern const uint32_t hal_core_frequency_hz;
-extern const uint32_t hal_pwm_frequency_hz;
-extern const float hal_full_scale_current_a;
-extern const float hal_full_scale_voltage_v;
-extern const float hal_control_t_s;
-
-
-/* Public interface */
-/* Start the hardware; CAN at `can_bitrate` (bit/s) */
-void hal_reset(uint32_t can_bitrate);
-void hal_set_pwm_state(enum hal_pwm_state_t state);
-void hal_set_pwm_reverse(bool reverse);
 /* The MCU's 96-bit unique ID, zero-padded to DroneCAN's 16 bytes */
-void hal_get_unique_id(uint8_t out[16]);
-float hal_get_temperature_degc(void);
-bool hal_get_fault(void);
-uint32_t hal_get_fault_detail(void);
-void hal_set_low_frequency_callback(hal_callback_t callback);
-void hal_set_high_frequency_callback(hal_control_callback_t callback);
-void hal_set_rc_pwm_callback(hal_pwm_callback_t callback);
-void hal_flash_protect(bool readonly);
-void hal_flash_erase(uint8_t *addr, size_t len);
-void hal_flash_write(uint8_t *addr, size_t len, const uint8_t *data);
-void hal_restart(void);
-/* Switch the bridge off and wait for the watchdog (fault handlers, failed checks) */
-extern "C" void __attribute__((noreturn)) hal_fault_stop(void);
-/* Start the independent watchdog (about 0.5 s); kick it from the main loop */
+void hal_unique_id(uint8_t out[16]);
+
+/* Start the independent watchdog; kick it from the main loop */
 void hal_watchdog_start(void);
 void hal_watchdog_kick(void);
+
+/* Bridge off, then a system reset */
+void __attribute__((noreturn)) hal_restart(void);
+
+/* Bridge off and wait for the watchdog (fault handlers, failed checks) */
+extern "C" void __attribute__((noreturn)) hal_fault_stop(void);

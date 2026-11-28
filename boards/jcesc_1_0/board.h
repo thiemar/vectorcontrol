@@ -198,13 +198,6 @@ bootloader never writes.
  *   PB[7]     USART1_RX                            30         USART1_RX
  */
 
-#define GPIO_PWMA_LOW (GPIO_OUTPUT | GPIO_PUSHPULL | GPIO_OUTPUT_CLEAR | \
-                       GPIO_PORTA | GPIO_PIN8)
-#define GPIO_PWMB_LOW (GPIO_OUTPUT | GPIO_PUSHPULL | GPIO_OUTPUT_CLEAR | \
-                       GPIO_PORTA | GPIO_PIN9)
-#define GPIO_PWMC_LOW (GPIO_OUTPUT | GPIO_PUSHPULL | GPIO_OUTPUT_CLEAR | \
-                       GPIO_PORTA | GPIO_PIN10)
-
 #define GPIO_PWMA_ENABLED GPIO_TIM1_CH1OUT_2
 #define GPIO_PWMB_ENABLED GPIO_TIM1_CH2OUT_2
 #define GPIO_PWMC_ENABLED GPIO_TIM1_CH3OUT_2
@@ -223,16 +216,52 @@ bootloader never writes.
                      GPIO_PORTB | GPIO_PIN0 | GPIO_OUTPUT_SET)
 
 /************************************************************************************
- * Parameter estimation configuration
+ * Power stage (app/include/power_stage.h)
  ************************************************************************************/
 
-#define PE_TEST_CYCLES 64.0f
-#define PE_START_FREQ_HZ 2812.5f
-#define PE_MIN_V_V float(1.0/8.0)
-#define PE_START_V_V 0.25f
-#define PE_MAX_V_V 4.0f
-#define PE_MIN_I_A 0.75f
-#define PE_MAX_I_A 6.0f
+/* 31.25 kHz PWM, a control step every PWM period (32 us) */
+#define BOARD_PWM_FREQUENCY_HZ 31250u
+#define BOARD_CONTROL_DIV 1u
+
+/*
+1 mOhm shunts and the DRV8305's 20 V/V amplifiers about VREF / 2; 20k:1k
+divider. The amplifiers settle within the 500 ns CS_BLANK and their own
+settling time.
+*/
+#define BOARD_ADC_VREF_V 3.3f
+#define BOARD_CURRENT_A_PER_V 50.0f
+#define BOARD_VBUS_V_PER_V 21.0f
+#define BOARD_ADC_PHASE_A_CHANNEL 1u
+#define BOARD_ADC_PHASE_B_CHANNEL 2u
+#define BOARD_ADC_PHASE_C_CHANNEL 3u
+#define BOARD_ADC_VBUS_CHANNEL 4u
+#define BOARD_SHUNT_SETTLING_NS 900u
+
+/* The DRV8305 inserts the dead time (88 ns, drv8305_settings.h) */
+#define BOARD_DEAD_TIME_NS 0u
+#define BOARD_DEAD_TIME_COMP_NS 88u
+#define BOARD_DEAD_TIME_BAND_A 0.5f
+
+/*
+No EN_GATE line, and in 3-input mode the DRV8305 holds the low sides on
+while its INHx inputs are low (TIM1 MOE off): the bridge cannot let the
+rotor coast, so a disarmed motor is tracked with the bridge on at zero
+current.
+*/
+#define BOARD_CAN_COAST 0
+#define BOARD_GATE_WAKE_US 0u
+#define BOARD_GATE_OFF_TO_COAST 0
+
+/* Control core limits (motor_control.h) */
+#define BOARD_VBUS_MIN_V 6.0f
+#define BOARD_PROBE_MAX_A 20.0f
+#define BOARD_PROBE_STILL_A 0.3f
+#define BOARD_IDENTIFY_START_FREQUENCY_HZ 2812.5f
+#define BOARD_IDENTIFY_MIN_V float(1.0/8.0)
+#define BOARD_IDENTIFY_START_V 0.25f
+#define BOARD_IDENTIFY_MAX_V 4.0f
+#define BOARD_IDENTIFY_MIN_I 0.75f
+#define BOARD_IDENTIFY_MAX_I 6.0f
 
 /*
 Protection limits (see app/include/protection.h). Placeholders until the
@@ -247,78 +276,4 @@ Temperatures are the MCU's internal sensor.
 #define BOARD_TEMP_DERATE_END_DEGC 110.0f
 #define BOARD_TEMP_DERATE_FLOOR 0.25f
 
-/************************************************************************************
- * Public Data
- ************************************************************************************/
-
-#ifndef __ASSEMBLY__
-
-#undef EXTERN
-#if defined(__cplusplus)
-#define EXTERN extern "C"
-extern "C"
-{
-#else
-#define EXTERN extern
-#endif
-
-/****************************************************************************
- * Public Functions
- ****************************************************************************/
-
-/************************************************************************************
- * Name: board_initialize
- *
- * Description:
- *   All STM32 architectures must provide the following entry point.  This entry point
- *   is called early in the initialization -- after all memory has been configured
- *   and mapped but before any devices have been initialized.
- *
- ************************************************************************************/
-
-inline static void board_initialize(void)
-{
-    putreg32(getreg32(STM32_RCC_AHBENR) | RCC_AHBENR_IOPAEN |
-             RCC_AHBENR_DMA1EN | RCC_AHBENR_IOPBEN | RCC_AHBENR_ADC12EN,
-             STM32_RCC_AHBENR);
-    putreg32(getreg32(STM32_RCC_APB1ENR) | RCC_APB1ENR_CAN1EN |
-             RCC_APB1ENR_SPI3EN | RCC_APB1ENR_TIM2EN,
-             STM32_RCC_APB1ENR);
-    putreg32(getreg32(STM32_RCC_APB2ENR) | RCC_APB2ENR_TIM1EN |
-             RCC_APB2ENR_SYSCFGEN,
-             STM32_RCC_APB2ENR);
-
-    putreg32(getreg32(STM32_RCC_APB1RSTR) | RCC_APB1RSTR_CAN1RST,
-             STM32_RCC_APB1RSTR);
-    putreg32(getreg32(STM32_RCC_APB1RSTR) & ~RCC_APB1RSTR_CAN1RST,
-             STM32_RCC_APB1RSTR);
-
-    stm32_configgpio(GPIO_CAN_RX_2);
-    stm32_configgpio(GPIO_CAN_TX_2);
-
-    stm32_configgpio(GPIO_SPI3_SCK_1);
-    stm32_configgpio(GPIO_SPI3_MISO_1);
-    stm32_configgpio(GPIO_SPI3_MOSI_1);
-    stm32_configgpio(GPIO_HALL_CS);
-    stm32_configgpio(GPIO_DRV_CS);
-
-    stm32_configgpio(GPIO_PWMA_LOW);
-    stm32_configgpio(GPIO_PWMB_LOW);
-    stm32_configgpio(GPIO_PWMC_LOW);
-
-    stm32_configgpio(GPIO_ADC1_CH1);
-    stm32_configgpio(GPIO_ADC1_CH2);
-    stm32_configgpio(GPIO_ADC1_CH3);
-    stm32_configgpio(GPIO_ADC1_CH4);
-    stm32_configgpio(GPIO_ADC1_CH5);
-    stm32_configgpio(GPIO_ADC1_CH10);
-    stm32_configgpio(GPIO_ADC1_CH15);
-}
-
-#undef EXTERN
-#if defined(__cplusplus)
-}
-#endif
-
-#endif /* __ASSEMBLY__ */
-
+/* board_init and the gate driver hooks (power_stage.h): board.cpp */

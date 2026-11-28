@@ -29,7 +29,7 @@ SOFTWARE.
 
 /*
 Space-vector modulation and the per-phase corrections around it, for the
-chip drives (app/src/stm32f30x/drive.cpp, app/src/stm32f4/drive.cpp).
+chip drives (app/chip/stm32f302/drive.cpp, app/chip/stm32f446/drive.cpp).
 Portable and inline: the drives call it from the control interrupt, and the
 host tests check it.
 
@@ -63,59 +63,84 @@ struct modulator_config_t {
 struct modulator_output_t {
     uint16_t ticks[3];           /* compare values, phases A, B, C */
     uint8_t max_phase;           /* the phase with the highest duty */
-    uint8_t mid_phase;           /* and the next */
+    uint8_t mid_phase;           /* and the next (distinct, also on ties) */
 };
 
 
-static inline float modulator_clamp_(float x, float lo, float hi) {
-    return std::min(hi, std::max(lo, x));
+/*
+Branch-free on the Cortex-M4 (FPv4 has no VMAXNM): max(a, b) is
+(a + b + |a - b|) / 2, and a clamp to [-1, 1] is (|x + 1| - |x - 1|) / 2.
+*/
+static inline float modulator_unit_clamp_(float x) {
+    return 0.5f * (std::abs(x + 1.0f) - std::abs(x - 1.0f));
 }
 
 
-/* Phase quantities from alpha-beta (amplitude invariant) */
-static inline void modulator_phases_(float out[3], const float ab[2]) {
-    out[0] = ab[0];
-    out[1] = -0.5f * ab[0] + 0.866025404f * ab[1];
-    out[2] = -0.5f * ab[0] - 0.866025404f * ab[1];
+/* Compare value for a duty d (in compare ticks), rounded, within [0, full] */
+static inline uint16_t modulator_ticks_(float d_ticks, int32_t full) {
+    int32_t t = int32_t(d_ticks + 0.5f);   /* toward zero: -0.5 .. 0 is 0 too */
+    t = t < 0 ? 0 : t;
+    return uint16_t(t > full ? full : t);
 }
 
 
-inline void modulator_update(const struct modulator_config_t& config,
-                             const float v_ab_v[2], const float i_ab_a[2],
-                             float inv_vbus,
-                             struct modulator_output_t& out) {
-    float v[3], i[3], d[3];
-    uint8_t hi, mid, lo;
+/*
+Always inlined: the drives pass a constant configuration, so on a board
+without dead-time compensation the correction drops out at compile time.
+*/
+inline void __attribute__((always_inline)) modulator_update(
+        const struct modulator_config_t& config, const float v_ab_v[2],
+        const float i_ab_a[2], float inv_vbus,
+        struct modulator_output_t& out) {
+    const float full = config.full_ticks;
+    const int32_t full_i = int32_t(full);
 
-    /* Phase voltages, per unit of the bus */
-    const float k = float(1.0 / 1.7320508075688772) * inv_vbus;
-    const float ab[2] = {v_ab_v[0] * k, v_ab_v[1] * k};
-    modulator_phases_(v, ab);
-    modulator_phases_(i, i_ab_a);
+    /* Phase voltages in compare ticks (per unit of the bus, times full) */
+    const float k = float(1.0 / 1.7320508075688772) * inv_vbus * full;
+    const float va = v_ab_v[0] * k;
+    const float vb = v_ab_v[1] * (k * 0.866025404f);
+    const float v0 = va;
+    const float v1 = vb - 0.5f * va;
+    const float v2 = -vb - 0.5f * va;
 
-    /* Order the phases by voltage */
-    hi = 0u;
-    lo = 0u;
-    if (v[1] > v[hi]) { hi = 1u; }
-    if (v[2] > v[hi]) { hi = 2u; }
-    if (v[1] < v[lo]) { lo = 1u; }
-    if (v[2] < v[lo]) { lo = 2u; }
-    if (hi == lo) {
-        /* All equal (the zero vector) */
-        lo = 2u;
-        hi = 0u;
+    /* Min-max injection: centre the highest and lowest in the bus */
+    const float s01 = v0 + v1, d01 = std::abs(v0 - v1);
+    const float hi01 = 0.5f * (s01 + d01), lo01 = 0.5f * (s01 - d01);
+    const float offset = 0.5f * full -
+        0.25f * (s01 + 2.0f * v2 + std::abs(hi01 - v2) - std::abs(lo01 - v2));
+
+    float d0 = v0 + offset, d1 = v1 + offset, d2 = v2 + offset;
+    if (config.dead_time_frac != 0.0f) {
+        /* The current expected over the period, per phase */
+        const float ka = i_ab_a[0] * config.inv_band_a;
+        const float kb = i_ab_a[1] * (config.inv_band_a * 0.866025404f);
+        const float dt = config.dead_time_frac * full;
+        d0 += dt * modulator_unit_clamp_(ka);
+        d1 += dt * modulator_unit_clamp_(kb - 0.5f * ka);
+        d2 += dt * modulator_unit_clamp_(-kb - 0.5f * ka);
     }
-    mid = uint8_t(3u - hi - lo);
 
-    const float offset = 0.5f - 0.5f * (v[hi] + v[lo]);
-    for (uint32_t p = 0; p < 3u; p++) {
-        d[p] = v[p] + offset +
-               config.dead_time_frac *
-               modulator_clamp_(i[p] * config.inv_band_a, -1.0f, 1.0f);
-        d[p] = modulator_clamp_(d[p], 0.0f, 1.0f);
-        out.ticks[p] = uint16_t(d[p] * config.full_ticks + 0.5f);
+    out.ticks[0] = modulator_ticks_(d0, full_i);
+    out.ticks[1] = modulator_ticks_(d1, full_i);
+    out.ticks[2] = modulator_ticks_(d2, full_i);
+
+    /*
+    The phases by duty, after the dead-time correction (which can reorder
+    two phases at nearly the same voltage): the highest has the shortest
+    low-side window
+    */
+    const uint32_t t0 = out.ticks[0], t1 = out.ticks[1], t2 = out.ticks[2];
+    uint8_t mx = 0u, mid;
+    if (t1 > t0) {
+        mx = t2 > t1 ? 2u : 1u;
+        mid = mx == 2u ? 1u : (t2 >= t0 ? 2u : 0u);
+    } else if (t2 > t0) {
+        mx = 2u;
+        mid = 0u;
+    } else {
+        mid = t1 >= t2 ? 1u : 2u;
     }
-    out.max_phase = hi;
+    out.max_phase = mx;
     out.mid_phase = mid;
 }
 

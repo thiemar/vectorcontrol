@@ -1,5 +1,5 @@
 /*
-Copyright (C) 2014-2015 Thiemar Pty Ltd
+Copyright (C) 2014-2026 Thiemar Pty Ltd
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -22,32 +22,15 @@ SOFTWARE.
 
 #pragma once
 
-#ifdef NDEBUG
-    #define esc_assert(__e) ((void)0)
-#else
-    #define esc_assert(__e) ((__e) ? (void)0 : __esc_assert_func (__FILE__, __LINE__, \
-                                                               __ASSERT_FUNC, #__e))
+#include <cstdint>
 
-    #ifndef __ASSERT_FUNC
-        /* Use g++'s demangled names in C++.  */
-        #if defined __cplusplus && defined __GNUC__
-            #define __ASSERT_FUNC __PRETTY_FUNCTION__
 
-        /* C99 requires the use of __func__, gcc also supports it.  */
-        #elif defined __GNUC__ || __STDC_VERSION__ >= 199901L
-            #define __ASSERT_FUNC __func__
-        /* failed to detect __func__ support.  */
-        #else
-            #define __ASSERT_FUNC ((char *) 0)
-        #endif
-    #endif
-#endif
-
-extern void
-__attribute__((noreturn))
-__esc_assert_func (
-    const char *file,
-    int line,
-    const char *func,
-    const char *failedexpr
-);
+/*
+The DRV8305's SPI on the STM32F302 boards: SPI3, with the board's
+GPIO_DRV_CS as chip select. Main loop only; each frame takes about 2 us.
+Frames as drv8305.h expects: bit 15 read, bits 14-11 the address, bits 10-0
+the data.
+*/
+void drv8305_spi_init(void);
+uint16_t drv8305_spi_read(uint8_t reg_addr);
+void drv8305_spi_write(uint8_t reg_addr, uint16_t reg_val);

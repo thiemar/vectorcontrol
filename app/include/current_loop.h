@@ -30,7 +30,8 @@ struct current_loop_config_t {
     float kp;              /* V/A */
     float ki;              /* per step, on the voltage the integrator lacked */
     float ls_h;            /* decoupling */
-    float max_voltage_v;   /* also limited to 0.95 Vbus */
+    float max_voltage_v;   /* also limited to modulation x Vbus */
+    float modulation;      /* the drive's limit (control_limits_t) */
     float error_limit_a;   /* q error limit (the proportional kick) */
 };
 
@@ -80,7 +81,7 @@ public:
         vd = c.kp * ed + ccd;
         vq = c.kp * eq + ccq;
 
-        v_max = std::min(c.max_voltage_v, 0.95f * vbus);
+        v_max = std::min(c.max_voltage_v, c.modulation * vbus);
         vd = std::min(v_max, std::max(-v_max, vd));
         vq_max = __VSQRTF(std::max(0.0f, v_max * v_max - vd * vd));
         vq = std::min(vq_max, std::max(-vq_max, vq));

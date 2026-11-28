@@ -145,6 +145,7 @@ inline control_limits_t test_limits(float t_s = 32e-6f, float pwm_period_s = 16e
     l.pwm_period_s = pwm_period_s;
     l.vbus_trip_v = 32.0f;
     l.vbus_min_v = 6.0f;
+    l.max_modulation = 0.95f;
     l.can_coast = can_coast;
     l.probe_max_a = 20.0f;
     l.probe_still_a = 0.3f;
@@ -243,6 +244,7 @@ struct DriveSim {
 
         prev = out;
         core.step(in, out);
+        core.finish();
         if (in.fault) {
             // The drive switches the bridge off itself before calling the core
             prev.bridge = DRIVE_BRIDGE_OFF;

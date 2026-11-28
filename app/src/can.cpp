@@ -34,7 +34,9 @@
  *
  ****************************************************************************/
 
+#include <cstring>
 #include <stm32.h>
+#include <irq.h>
 #include "can.h"
 
 
@@ -68,6 +70,23 @@
 #define CAN_BTR_LBK_SHIFT 30
 #define CAN_TSR_RQCP_SHFTS    8
 
+
+
+/*
+Receive queue: written by the two FIFO interrupts (same priority, so they do
+not pre-empt each other), read by the main loop. One producer side and one
+consumer, so the indices need only compiler barriers on a single core.
+*/
+struct can_rx_frame_t {
+    uint32_t id;
+    uint32_t dlc;
+    uint32_t data[2];
+};
+
+static struct can_rx_frame_t rx_queue_[CAN_RX_QUEUE_LENGTH];
+static volatile uint32_t rx_head_;     /* next to write (interrupts) */
+static volatile uint32_t rx_tail_;     /* next to read (main loop) */
+static volatile uint32_t rx_dropped_;
 
 
 static can_speed_t can_freq2speed_(int freq)
@@ -138,9 +157,16 @@ int can_init(int freq)
 
     if (timeout < 1) {
         return -1;
-    } else {
-        return 0;
     }
+
+    /* Received frames by interrupt, below the control interrupt's priority */
+    rx_head_ = rx_tail_ = rx_dropped_ = 0u;
+    putreg32(CAN_IER_FMPIE0 | CAN_IER_FMPIE1, STM32_CAN1_IER);
+    up_prioritize_irq(STM32_IRQ_CAN1RX0, NVIC_SYSH_PRIORITY_DEFAULT);
+    up_prioritize_irq(STM32_IRQ_CAN1RX1, NVIC_SYSH_PRIORITY_DEFAULT);
+    up_enable_irq(STM32_IRQ_CAN1RX0);
+    up_enable_irq(STM32_IRQ_CAN1RX1);
+    return 0;
 }
 
 
@@ -177,33 +203,67 @@ void can_tx(
 }
 
 
+static void can_drain_fifo_(uint32_t fifo) {
+    const uint32_t rfr = fifo ? STM32_CAN1_RF1R : STM32_CAN1_RF0R;
+
+    while (getreg32(rfr) & CAN_RFR_FMP_MASK) {
+        const uint32_t head = rx_head_;
+        if (head - rx_tail_ < CAN_RX_QUEUE_LENGTH) {
+            struct can_rx_frame_t& f = rx_queue_[head % CAN_RX_QUEUE_LENGTH];
+            f.id = (getreg32(STM32_CAN1_RIR(fifo)) & CAN_RIR_EXID_MASK) >>
+                   CAN_RIR_EXID_SHIFT;
+            f.dlc = (getreg32(STM32_CAN1_RDTR(fifo)) & CAN_RDTR_DLC_MASK) >>
+                    CAN_RDTR_DLC_SHIFT;
+            f.data[0] = getreg32(STM32_CAN1_RDLR(fifo));
+            f.data[1] = getreg32(STM32_CAN1_RDHR(fifo));
+            asm volatile ("" ::: "memory");
+            rx_head_ = head + 1u;
+        } else {
+            rx_dropped_ = rx_dropped_ + 1u;
+        }
+        /* Release the FIFO entry */
+        putreg32(CAN_RFR_RFOM, rfr);
+    }
+    /* A frame lost in hardware, before the interrupt ran */
+    if (getreg32(rfr) & CAN_RFR_FOVR) {
+        putreg32(CAN_RFR_FOVR, rfr);
+        rx_dropped_ = rx_dropped_ + 1u;
+    }
+}
+
+
+extern "C" void stm32_can1rx0(void) {
+    can_drain_fifo_(0u);
+}
+
+
+extern "C" void stm32_can1rx1(void) {
+    can_drain_fifo_(1u);
+}
+
+
 bool can_rx(
-    uint8_t fifo,
-    uint8_t *filter_id,
     uint32_t *message_id,
     size_t *length,
     uint8_t *message
 ) {
-    uint32_t data[2];
-    const uint32_t fifos[] = { STM32_CAN1_RF0R, STM32_CAN1_RF1R };
-
-    if (getreg32(fifos[fifo & 1]) & CAN_RFR_FMP_MASK) {
-        *message_id = (getreg32(STM32_CAN1_RIR(fifo)) & CAN_RIR_EXID_MASK) >>
-                      CAN_RIR_EXID_SHIFT;
-        *length = (getreg32(STM32_CAN1_RDTR(fifo)) & CAN_RDTR_DLC_MASK) >>
-                  CAN_RDTR_DLC_SHIFT;
-        *filter_id = (getreg32(STM32_CAN1_RDTR(fifo)) & CAN_RDTR_FM_MASK) >>
-                     CAN_RDTR_FM_SHIFT;
-        data[0] = getreg32(STM32_CAN1_RDLR(fifo));
-        data[1] = getreg32(STM32_CAN1_RDHR(fifo));
-
-        putreg32(CAN_RFR_RFOM, fifos[fifo & 1]);
-        memcpy(message, data, sizeof(data));
-
-        return true;
-    } else {
+    const uint32_t tail = rx_tail_;
+    if (tail == rx_head_) {
         return false;
     }
+    asm volatile ("" ::: "memory");
+    const struct can_rx_frame_t& f = rx_queue_[tail % CAN_RX_QUEUE_LENGTH];
+    *message_id = f.id;
+    *length = f.dlc > 8u ? 8u : f.dlc;
+    memcpy(message, f.data, sizeof(f.data));
+    asm volatile ("" ::: "memory");
+    rx_tail_ = tail + 1u;
+    return true;
+}
+
+
+uint32_t can_rx_dropped(void) {
+    return rx_dropped_;
 }
 
 

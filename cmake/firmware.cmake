@@ -12,7 +12,7 @@
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
 # The optimisation level is set per target below. Keep CMake's build-type flags from adding
-# -DNDEBUG: that would compile out esc_assert, which stops the bridge on a failed check.
+# -DNDEBUG, so the build type never changes the firmware's code.
 foreach(_lang C CXX ASM)
     string(REPLACE "-DNDEBUG" "" CMAKE_${_lang}_FLAGS_MINSIZEREL "${CMAKE_${_lang}_FLAGS_MINSIZEREL}")
     string(REPLACE "-DNDEBUG" "" CMAKE_${_lang}_FLAGS_RELEASE "${CMAKE_${_lang}_FLAGS_RELEASE}")
@@ -28,9 +28,11 @@ if(NOT VC_GIT_SHORT MATCHES "^[0-9a-fA-F]+$")
     set(VC_GIT_SHORT ffffffff)
 endif()
 
-# The board directory holds everything board-specific: board.h (the configuration header),
-# board.cpp (the board's half of the HAL, compiled as part of app/src/hal.cpp), app.ld (the
-# application's linker script), mubl/ (the µBL board file), and the board's debug files.
+# The board directory holds everything board-specific: board.h (the configuration header,
+# with the power stage's constants), board.cpp (board_init and the gate driver hooks,
+# app/include/power_stage.h), app.ld (the application's linker script), mubl/ (the µBL board
+# file), and the board's debug files. app/chip/<chip>/ holds the chip's drive (TIM1, ADC and
+# the control interrupt, app/include/drive.h).
 set(VC_CONFIG_HEADER "${VC_BOARD_DIR}/board.h")
 set(VC_APP_LINKER_SCRIPT "${VC_BOARD_DIR}/app.ld")
 set(VC_MUBL_DIR "${VC_ROOT}/third_party/mubl")
@@ -63,7 +65,11 @@ set(VC_FW_FLAGS ${VC_CPU_FLAGS} -fno-common -fmessage-length=0 -ffunction-sectio
     -include "${VC_CONFIG_HEADER}")
 # CMSIS 4 headers use "register", which C++17 deprecates.
 set(VC_FW_CXX_FLAGS -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -Wno-register)
-set(VC_APP_OPT -Os -ffast-math)
+# -Os, and -O2 for the control interrupt's path (the core and the chip drive). No -ffast-math:
+# the parameter checks rely on NaN comparing false (erased flash reads as NaN), and
+# -fno-math-errno is all the control code needs from it (sqrtf as one instruction).
+set(VC_APP_OPT -Os -fno-math-errno)
+set(VC_FAST_OPT -O2 -fno-math-errno)
 
 set(VC_APP_DEFINES
     SW_VERSION_MAJOR=${VC_SW_VERSION_MAJOR}
@@ -114,6 +120,8 @@ target_compile_options(vc_dronecan PRIVATE ${VC_CPU_FLAGS} -Os -fno-common -ffun
 
 add_library(vc_core STATIC ${VC_CORE_SOURCES})
 vc_firmware_target(vc_core "${VC_APP_OPT}")
+set_source_files_properties(app/src/motor_control.cpp app/src/identifier.cpp
+                            PROPERTIES COMPILE_OPTIONS "${VC_FAST_OPT}")
 target_include_directories(vc_core PUBLIC "${VC_ROOT}/app/include")
 target_compile_definitions(vc_core PRIVATE ${VC_APP_DEFINES})
 target_link_libraries(vc_core PUBLIC vc_dronecan)
@@ -131,23 +139,31 @@ add_custom_command(OUTPUT ${VC_MEMORY_LD}
     VERBATIM)
 add_custom_target(vc_memory_ld DEPENDS ${VC_MEMORY_LD})
 
+# The chip drive, the board's file, and the board's extra sources (VC_BOARD_SOURCES in
+# board.cmake: the DRV8305's SPI on the boards that have one)
+set(VC_CHIP_DIR "${VC_ROOT}/app/chip/${VC_CHIP}")
 add_executable(app
     ${VC_ARCH_SOURCES}
+    app/chip/${VC_CHIP}/drive.cpp
+    ${VC_BOARD_SOURCES}
+    boards/${VECTORCONTROL_BOARD}/board.cpp
     app/src/_cxx.cpp
     app/src/app_vectors.c
     app/src/boot.cpp
     app/src/can.cpp
     app/src/hal.cpp
     app/src/main.cpp
-    app/src/perf.cpp
 )
+set_source_files_properties(app/chip/${VC_CHIP}/drive.cpp PROPERTIES COMPILE_OPTIONS
+                            "${VC_FAST_OPT}")
 # boot.cpp reads the µBL board file and µBL's application interface.
 set_source_files_properties(app/src/boot.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${VC_MUBL_DIR}/src;${VC_MUBL_DIR}/app")
 set(VC_APP_NAME "${VECTORCONTROL_BOARD}-app")
 set_target_properties(app PROPERTIES OUTPUT_NAME "${VC_APP_NAME}" SUFFIX .elf)
 vc_firmware_target(app "${VC_APP_OPT}")
-target_include_directories(app PRIVATE "${VC_ROOT}/app/include" "${VC_BOARD_DIR}")
+target_include_directories(app PRIVATE "${VC_ROOT}/app/include" "${VC_ROOT}/app/chip"
+                           "${VC_CHIP_DIR}" "${VC_BOARD_DIR}")
 target_compile_definitions(app PRIVATE ${VC_APP_DEFINES})
 target_link_libraries(app PRIVATE vc_core)
 target_link_options(app PRIVATE ${VC_CPU_FLAGS} ${VC_APP_OPT} -T${VC_APP_LINKER_SCRIPT}

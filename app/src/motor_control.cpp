@@ -76,6 +76,7 @@ void MotorControl::derive(const struct control_params_t& p, float rs_r,
     out.current.ki = t * rs_r / ls_h;
     out.current.ls_h = ls_h;
     out.current.max_voltage_v = p.max_voltage_v;
+    out.current.modulation = limits.max_modulation;
     out.current.error_limit_a = out.accel_current_a;
 
     out.observer.t_s = t;
@@ -115,9 +116,14 @@ void MotorControl::init(const struct control_limits_t& limits) {
     stationary_ = false;
     identified_ = false;
     i_ref_a_ = 0.0f;
+    vbus_v_ = 0.0f;
+    lead_s_ = 1.5f * limits.t_s - 0.5f * limits.pwm_period_s;
+    v_weight_ = 0.5f * limits.pwm_period_s / limits.t_s;
+    observe_pending_ = false;
     v_last_[0] = v_last_[1] = v_prev_[0] = v_prev_[1] = 0.0f;
     i_out_[0] = i_out_[1] = 0.0f;
     probe_count_ = probe_tries_ = 0u;
+    probe_length_ = CONTROL_PROBE_STEPS;
     beep_count_seen_ = 0u;
     audio_steps_ = 0u;
     audio_phase_ = audio_step_rad_ = audio_v_ = 0.0f;
@@ -187,6 +193,7 @@ void MotorControl::enter_fault_(uint32_t code) {
 void MotorControl::begin_probe_(enum purpose_t purpose) {
     purpose_ = purpose;
     probe_count_ = 0u;
+    probe_length_ = CONTROL_PROBE_STEPS;
     probe_holdoff_ = uint32_t(0.05f / limits_.t_s);
     enter_(CONTROL_PROBE);
 }
@@ -245,7 +252,7 @@ void MotorControl::step(const struct drive_sample_t& in,
     const float mirror = params_.reverse ? -1.0f : 1.0f;
     const float i_ab[2] = {in.i_ab_a[0], mirror * in.i_ab_a[1]};
     const float vbus = in.vbus_v;
-    const float w = 0.5f * limits_.pwm_period_s / limits_.t_s;
+    const float w = v_weight_;
     float v_mean[2], v_out[2] = {0.0f, 0.0f}, i_out[2] = {0.0f, 0.0f};
     enum drive_bridge_t bridge = DRIVE_BRIDGE_ON;
 
@@ -258,10 +265,6 @@ void MotorControl::step(const struct drive_sample_t& in,
     /* What the bridge applied since the last sample (core frame) */
     v_mean[0] = v_prev_[0] + (v_last_[0] - v_prev_[0]) * w;
     v_mean[1] = v_prev_[1] + (v_last_[1] - v_prev_[1]) * w;
-
-    /* The supervisor's command; keep the last one if it is part way through */
-    (void)command_.try_read(cmd_);
-    audio_update_();
 
     if (state_ != CONTROL_FAULT) {
         uint32_t code = in.fault;
@@ -289,16 +292,9 @@ void MotorControl::step(const struct drive_sample_t& in,
 
         case CONTROL_TRACK: {
             const float audio_v = audio_step_();
+            foc_output_(i_ab, vbus, 0.0f, audio_v, v_out, i_out);
             /* phi too: at zero current it is the cleanest measurement */
-            foc_step_(i_ab, v_mean, vbus, 0, false, locked_, 0.0f, audio_v,
-                      v_out, i_out);
-            update_lock_();
-            stationary_ = !locked_;
-            if (purpose_ == PURPOSE_RUN &&
-                    float(state_steps_) * limits_.t_s >= CONTROL_SETTLE_S) {
-                /* Settled after a probe of a turning rotor */
-                begin_run_();
-            }
+            observe_(i_ab, v_mean, 0, false, locked_);
             break;
         }
 
@@ -341,25 +337,11 @@ void MotorControl::step(const struct drive_sample_t& in,
             break;
 
         case CONTROL_RUN: {
+            /* The current finish chose at the last step (outer loop) */
             stationary_ = false;
-            if (!cmd_.run) {
-                enter_(CONTROL_STOP);
-            }
             const float audio_v = audio_step_();
-            const float i_ref = state_ == CONTROL_RUN ?
-                                run_reference_(vbus) : i_ref_a_;
-            foc_step_(i_ab, v_mean, vbus, direction_, !locked_, locked_,
-                      i_ref, audio_v, v_out, i_out);
-            update_lock_();
-            if (locked_) {
-                phi_locked_steps_++;
-                unlocked_steps_ = 0u;
-            } else if (++unlocked_steps_ >
-                       uint32_t(CONTROL_STALL_S / limits_.t_s)) {
-                enter_fault_(CONTROL_FAULT_STALL);
-                bridge = DRIVE_BRIDGE_SHUTDOWN;
-                v_out[0] = v_out[1] = 0.0f;
-            }
+            foc_output_(i_ab, vbus, i_ref_a_, audio_v, v_out, i_out);
+            observe_(i_ab, v_mean, direction_, !locked_, locked_);
             break;
         }
 
@@ -367,8 +349,8 @@ void MotorControl::step(const struct drive_sample_t& in,
             if (cmd_.run) {
                 /* Throttle back before the motor stopped: carry on */
                 begin_run_();
-                foc_step_(i_ab, v_mean, vbus, direction_, !locked_, locked_,
-                          0.0f, 0.0f, v_out, i_out);
+                foc_output_(i_ab, vbus, 0.0f, 0.0f, v_out, i_out);
+                observe_(i_ab, v_mean, direction_, !locked_, locked_);
                 break;
             }
             /*
@@ -382,22 +364,8 @@ void MotorControl::step(const struct drive_sample_t& in,
                 std::min(limit, std::max(0.125f * config_.accel_current_a,
                                          0.5f));
             i_ref_a_ = i_ref;
-            foc_step_(i_ab, v_mean, vbus, direction_, false, false, i_ref,
-                      0.0f, v_out, i_out);
-            update_lock_();
-            if (!locked_ || slow_() ||
-                    float(state_steps_) * limits_.t_s >=
-                        CONTROL_STOP_TIMEOUT_S) {
-                i_ref_a_ = 0.0f;
-                direction_ = 0;
-                if (limits_.can_coast) {
-                    enter_(CONTROL_OFF);
-                    bridge = DRIVE_BRIDGE_OFF;
-                } else {
-                    purpose_ = PURPOSE_TRACK;
-                    enter_(CONTROL_TRACK);
-                }
-            }
+            foc_output_(i_ab, vbus, i_ref, 0.0f, v_out, i_out);
+            observe_(i_ab, v_mean, direction_, false, false);
             break;
         }
 
@@ -443,8 +411,82 @@ void MotorControl::step(const struct drive_sample_t& in,
     out.i_ab_a[0] = i_out[0];
     out.i_ab_a[1] = mirror * i_out[1];
     out.bridge = bridge;
+    vbus_v_ = vbus;
+}
 
-    write_telemetry_(vbus);
+
+/*
+The rest of a step, once the drive has written its output: none of this
+changes it. RUN: the lock from this step's observer update, the stall check
+(a stall switches the bridge off from the next step), and the outer loop's
+current for the next step, from the same observer state the next step
+would have read it from.
+*/
+void MotorControl::finish(void) {
+    /*
+    The supervisor's command for the next step; keep the last one if it is
+    part way through
+    */
+    (void)command_.try_read(cmd_);
+    audio_update_();
+
+    if (observe_pending_) {
+        observe_pending_ = false;
+        observer_.update(observe_i_ab_, observe_v_ab_, observe_direction_,
+                         observe_forced_, observe_phi_);
+    }
+
+    switch (state_) {
+        case CONTROL_TRACK:
+            update_lock_();
+            stationary_ = !locked_;
+            if (purpose_ == PURPOSE_RUN &&
+                    float(state_steps_) * limits_.t_s >= CONTROL_SETTLE_S) {
+                /* Settled after a probe of a turning rotor */
+                begin_run_();
+            }
+            break;
+
+        case CONTROL_RUN:
+            update_lock_();
+            if (locked_) {
+                phi_locked_steps_++;
+                unlocked_steps_ = 0u;
+            } else if (++unlocked_steps_ >
+                       uint32_t(CONTROL_STALL_S / limits_.t_s)) {
+                enter_fault_(CONTROL_FAULT_STALL);
+                break;
+            }
+            if (!cmd_.run) {
+                /* STOP sets its own braking current */
+                enter_(CONTROL_STOP);
+            } else {
+                (void)run_reference_(vbus_v_);
+            }
+            break;
+
+        case CONTROL_STOP:
+            update_lock_();
+            if (!locked_ || slow_() ||
+                    float(state_steps_) * limits_.t_s >=
+                        CONTROL_STOP_TIMEOUT_S) {
+                /* The bridge goes off (or tracks) from the next step */
+                i_ref_a_ = 0.0f;
+                direction_ = 0;
+                if (limits_.can_coast) {
+                    enter_(CONTROL_OFF);
+                } else {
+                    purpose_ = PURPOSE_TRACK;
+                    enter_(CONTROL_TRACK);
+                }
+            }
+            break;
+
+        default:
+            break;
+    }
+
+    write_telemetry_(vbus_v_);
 }
 
 
@@ -525,7 +567,11 @@ probe ends early once the current reaches probe_max_a.
 
 The back-EMF over the first and second halves of the probe gives the
 rotation, so the speed and direction; the speed and the vector give the
-angle and phi. With one change only (a fast rotor), the direction comes
+angle and phi. A slow rotor turns too little over CONTROL_PROBE_STEPS for
+the direction to stand out of the noise (a wrong one puts the angle half a
+turn out), so below CONTROL_PROBE_TURN_RAD between the halves the probe
+carries on, to CONTROL_PROBE_MAX_STEPS: four times the rotation, and a
+quarter of the noise in each half. With one change only (a fast rotor), the direction comes
 from the current at the start point, which built up from zero after the
 bridge was switched on, and the speed from the magnitude and phi0. Results
 that do not hang together (noise, or phi far from what mot_kv says) are
@@ -552,9 +598,10 @@ void MotorControl::probe_step_(const float i_ab[2], bool ready) {
     }
 
     const uint32_t n = probe_count_++;
+    const bool limited = i_sq >= i_max_sq;
     probe_i_[n][0] = i_ab[0];
     probe_i_[n][1] = i_ab[1];
-    if (n < CONTROL_PROBE_STEPS && i_sq < i_max_sq) {
+    if (n < probe_length_ && !limited) {
         return;
     }
 
@@ -579,9 +626,14 @@ void MotorControl::probe_step_(const float i_ab[2], bool ready) {
         const float a_sq = e_a[0] * e_a[0] + e_a[1] * e_a[1];
         const float b_sq = e_b[0] * e_b[0] + e_b[1] * e_b[1];
         e_mag = __VSQRTF(b_sq);
-        omega = fast_atan2(e_a[0] * e_b[1] - e_a[1] * e_b[0],
-                           e_a[0] * e_b[0] + e_a[1] * e_b[1]) /
-                (float(h) * t);
+        const float turn = fast_atan2(e_a[0] * e_b[1] - e_a[1] * e_b[0],
+                                      e_a[0] * e_b[0] + e_a[1] * e_b[1]);
+        if (!limited && n < CONTROL_PROBE_MAX_STEPS &&
+                std::abs(turn) < CONTROL_PROBE_TURN_RAD) {
+            probe_length_ = CONTROL_PROBE_MAX_STEPS;
+            return;
+        }
+        omega = turn / (float(h) * t);
         phi = std::abs(omega) > 0.0f ? e_mag / std::abs(omega) : 0.0f;
         /* The two halves should agree in magnitude, and phi with mot_kv */
         if (!(a_sq < 2.25f * b_sq && b_sq < 2.25f * a_sq &&
@@ -629,7 +681,10 @@ void MotorControl::probe_step_(const float i_ab[2], bool ready) {
     */
     theta = fast_atan2(e_b[1], e_b[0]) - signf_(omega) * float(M_PI / 2.0) +
             omega * (centre + t);
-    theta = std::remainder(theta, float(2.0 * M_PI));
+    /* To (-pi, pi]: omega (centre + t) can be several turns */
+    const float turns = theta * float(0.5 / M_PI);
+    theta -= float(2.0 * M_PI) *
+             float(int32_t(turns + (turns >= 0.0f ? 0.5f : -0.5f)));
     probe_done_(PROBE_TURNING, theta, omega, phi);
 }
 
@@ -778,29 +833,50 @@ void MotorControl::update_lock_(void) {
 
 
 /*
-Observer, current loop and the output voltage: the controller works in the
-frame of this sample's angle, and the output is placed at the angle of the
-middle of the period it will apply over (theta_next + w (T/2 - P/2)).
+The current loop and the output voltage, from the observer's angle and
+speed at this sample (its prediction from the last update: the observer
+itself updates after the output, in finish). The controller works in the
+frame of this sample's angle; the output takes effect T - P/2 after the
+sample, for T, so it is placed at the angle of the middle of that period.
+The only difference from updating the observer first is that the output
+leaves out this sample's angle correction, a small fraction of the angle
+error.
 */
-void MotorControl::foc_step_(const float i_ab[2], const float v_mean[2],
-                             float vbus, int direction, bool forced,
-                             bool adapt_phi, float i_ref, float audio_v,
-                             float out_v_ab[2], float out_i_ab[2]) {
-    float v_dq[2], s, c;
-    const float omega_prev = observer_.omega();
-    const float phi = observer_.phi();
+void MotorControl::foc_output_(const float i_ab[2], float vbus, float i_ref,
+                               float audio_v, float out_v_ab[2],
+                               float out_i_ab[2]) {
+    float i_dq[2], v_dq[2], s, c;
+    const float omega = observer_.omega();
 
-    observer_.update(i_ab, v_mean, direction, forced, adapt_phi);
+    park_transform(i_dq, i_ab, observer_.sin_next(), observer_.cos_next());
+    current_.update(v_dq, i_dq, 0.0f, i_ref, omega, observer_.phi(), vbus,
+                    audio_v);
 
-    current_.update(v_dq, observer_.i_dq(), 0.0f, i_ref, omega_prev, phi,
-                    vbus, audio_v);
-
-    RotorObserver::rotate_(s, c, observer_.sin_next(), observer_.cos_next(),
-                           observer_.omega() *
-                           (0.5f * limits_.t_s - 0.5f * limits_.pwm_period_s));
+    /* |omega lead| is at most 0.75 rad (observer_config_t.omega_max) */
+    float theta = observer_.theta() + omega * lead_s_;
+    if (theta > float(M_PI)) {
+        theta -= float(2.0 * M_PI);
+    } else if (theta < -float(M_PI)) {
+        theta += float(2.0 * M_PI);
+    }
+    sin_cos(s, c, theta);
     inverse_park_transform(out_v_ab, v_dq, s, c);
     out_i_ab[0] = -i_ref * s;
     out_i_ab[1] = i_ref * c;
+}
+
+
+/* The observer update for finish: this sample and the mean voltage before it */
+void MotorControl::observe_(const float i_ab[2], const float v_mean[2],
+                            int direction, bool forced, bool adapt_phi) {
+    observe_pending_ = true;
+    observe_i_ab_[0] = i_ab[0];
+    observe_i_ab_[1] = i_ab[1];
+    observe_v_ab_[0] = v_mean[0];
+    observe_v_ab_[1] = v_mean[1];
+    observe_direction_ = int8_t(direction);
+    observe_forced_ = forced;
+    observe_phi_ = adapt_phi;
 }
 
 

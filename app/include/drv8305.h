@@ -23,6 +23,7 @@ SOFTWARE.
 #pragma once
 
 #include <cstdint>
+#include "power_stage.h"
 
 #define DRV8305_WARN_ADDR 0x1u
 #define DRV8305_OV_VDS_FAULT_ADDR 0x2u
@@ -238,3 +239,47 @@ struct drv8305_status_t drv8305_clear_faults(
     drv8305_read_t read,
     drv8305_write_t write
 );
+
+
+/*
+A DRV8305 board's gate driver, as the board hooks (power_stage.h) drive it:
+configured once awake, polled each millisecond, faults latched until a
+clear succeeds. `awake` is drive_gate_awake (drive.h) on a board with
+EN_GATE: 0 while the DRV8305 is disabled or waking, and a new number after
+each wake (a board without EN_GATE gives a constant 1). After every wake
+the settings are written and checked again, in case EN_GATE low lost them,
+and what latched while it started up is cleared; a reading taken while the
+gate was being disabled is dropped. A setting that does not read back is
+BOARD_FAULT_GATE_CONFIG until a clear manages to write it.
+*/
+class Drv8305Gate {
+public:
+    constexpr Drv8305Gate(const struct drv8305_settings_t& settings,
+                          drv8305_read_t read,
+                          drv8305_write_t write, uint32_t (*awake)(void))
+        : settings_(settings), read_(read), write_(write), awake_(awake) {}
+
+    /* board_gate_init: awake, bridge off */
+    void configure(void);
+
+    /* board_gate_poll */
+    void poll(struct gate_status_t& out);
+
+    /* board_gate_clear */
+    void clear(void);
+
+private:
+    void write_settings_(void);
+    void take_(const struct drv8305_status_t& status, uint32_t awake);
+
+    const struct drv8305_settings_t& settings_;
+    drv8305_read_t read_;
+    drv8305_write_t write_;
+    uint32_t (*awake_)(void);
+
+    bool configured_ = false;
+    uint32_t awake_seen_ = 0u;
+    uint32_t fault_ = 0u;
+    uint32_t warning_ = 0u;
+};
+
