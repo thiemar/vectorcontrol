@@ -27,12 +27,13 @@ SOFTWARE.
 #include <stm32.h>
 
 #include <irq.h>
+#include <up_progmem.h>
 #include "hal.h"
 #include "can.h"
 #include "svm.h"
 #include "perf.h"
-#include "shared.h"
 #include "protection.h"
+#include "configuration.h"
 
 
 /* Hardware states */
@@ -43,10 +44,6 @@ static volatile enum hal_pwm_state_t pwm_state_;
 static volatile hal_callback_t low_frequency_task_;
 /* High-frequency (ADC update) control task callback */
 static volatile hal_control_callback_t high_frequency_task_;
-
-
-/* Bootloader parameters */
-static struct bootloader_app_shared_t bootloader_app_shared_;
 
 
 /* ADC measurements */
@@ -159,8 +156,35 @@ static void hal_init_sys_() {
 }
 
 
-uint8_t hal_get_can_node_id(void) {
-    return (uint8_t)(bootloader_app_shared_.node_id & 0x7Fu);
+void hal_get_unique_id(uint8_t out[16]) {
+    /* Reference manuals: unique device ID register (96 bits) */
+#if defined(CONFIG_STM32_STM32F446)
+    const uint8_t* uid = (const uint8_t*)0x1FFF7A10u;
+#else
+    const uint8_t* uid = (const uint8_t*)0x1FFFF7ACu;
+#endif
+    for (size_t i = 0; i < 16u; i++) {
+        out[i] = i < 12u ? uid[i] : 0u;
+    }
+}
+
+
+/*
+Parameter storage (configuration.h): the flash at FLASH_PARAM_ADDRESS, outside
+the region the bootloader writes (boards/<board>/mubl/board.h).
+*/
+const void* configuration_storage(void) {
+    return (const void*)FLASH_PARAM_ADDRESS;
+}
+
+
+void configuration_storage_write(const void* data, size_t size) {
+    const size_t page = up_progmem_getpage((size_t)FLASH_PARAM_ADDRESS);
+
+    /* The erase stalls the main loop; give it a full watchdog period */
+    hal_watchdog_kick();
+    up_progmem_erasepage(page);
+    up_progmem_write((size_t)FLASH_PARAM_ADDRESS, data, size);
 }
 
 

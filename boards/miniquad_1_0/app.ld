@@ -33,19 +33,13 @@
  *
  ****************************************************************************/
 
-/* The STM32F302K8 has 64KiB of FLASH beginning at address 0x0800:0000 and
- * 16KiB of SRAM beginning at address 0x2000:0000.  When booting from FLASH,
- * FLASH memory is aliased to address 0x0000:0000 where the code expects to
- * begin execution by jumping to the entry point in the 0x0800:0000 address
- * range.
- * The bootloader only uses the first 8KiB of flash.
+/* The flash and RAM regions (flash, sram) come from the board's µBL board file,
+ * boards/<board>/mubl/board.h, through cmake/memory.ld.S: the application
+ * starts where µBL puts it and keeps out of the handoff block at the start of
+ * RAM.
  */
 
-MEMORY
-{
-    flash (rx) : ORIGIN = 0x08002000, LENGTH = 52K
-    sram (rwx) : ORIGIN = 0x20000000, LENGTH = 16K
-}
+INCLUDE memory.ld
 
 OUTPUT_ARCH(arm)
 

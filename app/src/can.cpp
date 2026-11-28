@@ -207,55 +207,60 @@ bool can_rx(
 }
 
 
-void can_set_dtid_filter(
-    uint8_t fifo,
-    uint8_t filter_id,
-    bool is_service,
-    uint16_t dtid,
-    uint8_t node_id
-) {
-    uint32_t mask;
-    mask = (1u << filter_id);
-
-    /* Enable filter init mode */
-    putreg32(CAN_FMR_FINIT, STM32_CAN1_FMR);
-    /* Disable this filter */
-    putreg32(getreg32(STM32_CAN1_FA1R) & ~mask, STM32_CAN1_FA1R);
-    /* Enable 32-bit filter mode for this filter */
-    putreg32(getreg32(STM32_CAN1_FS1R) | mask, STM32_CAN1_FS1R);
-
-    /* Set the filter ID based on frame type */
-    if (is_service) { /* It's a service request */
-        putreg32(((dtid << 16u) | 0x8000u | (node_id << 0x8u) | 0x80u) <<
-                    CAN_RIR_EXID_SHIFT,
-                 STM32_CAN1_FIR(filter_id, 1));
-    } else { /* It's a message */
-        putreg32((dtid << 8u) << CAN_RIR_EXID_SHIFT,
-                 STM32_CAN1_FIR(filter_id, 1));
+int can_free_mailbox(void) {
+    const uint32_t tsr = getreg32(STM32_CAN1_TSR);
+    for (int mailbox = 0; mailbox < 3; mailbox++) {
+        if (tsr & (CAN_TSR_TME0 << mailbox)) {
+            return mailbox;
+        }
     }
+    return -1;
+}
+
+
+bool can_tx_idle(void) {
+    const uint32_t empty = CAN_TSR_TME0 | CAN_TSR_TME1 | CAN_TSR_TME2;
+    return (getreg32(STM32_CAN1_TSR) & empty) == empty;
+}
+
+
+void can_set_filter(
+    uint8_t fifo,
+    uint8_t bank,
+    uint32_t id,
+    uint32_t mask
+) {
+    const uint32_t bit = 1u << bank;
 
     /*
-    For messages, this mask matches DTID and "service not message" flag.
-    For service requests, it matches DTID, "request not response" flag,
-    destination node ID, and "service not message" flags.
+    Filter initialisation mode. Read-modify-write: on the F446 the same
+    register holds CAN2SB, the first bank of CAN2, which must stay where it
+    is (writing zero would give every bank to CAN2).
     */
-    putreg32(0x00FFFF80u << CAN_RIR_EXID_SHIFT, STM32_CAN1_FIR(filter_id, 2));
-
-
-    /* Set this filter to mask mode */
-    putreg32(getreg32(STM32_CAN1_FM1R) & ~mask, STM32_CAN1_FM1R);
+    putreg32(getreg32(STM32_CAN1_FMR) | CAN_FMR_FINIT, STM32_CAN1_FMR);
+    /* Disable this filter while it changes */
+    putreg32(getreg32(STM32_CAN1_FA1R) & ~bit, STM32_CAN1_FA1R);
+    /* One 32-bit filter in identifier-and-mask mode, extended frames */
+    putreg32(getreg32(STM32_CAN1_FS1R) | bit, STM32_CAN1_FS1R);
+    putreg32(getreg32(STM32_CAN1_FM1R) & ~bit, STM32_CAN1_FM1R);
+    putreg32(((id & 0x1FFFFFFFu) << CAN_RIR_EXID_SHIFT) | CAN_RIR_IDE,
+             STM32_CAN1_FIR(bank, 1));
+    putreg32(((mask & 0x1FFFFFFFu) << CAN_RIR_EXID_SHIFT) | CAN_RIR_IDE,
+             STM32_CAN1_FIR(bank, 2));
 
     if (fifo) {
-        /* Set this filter to FIFO 1 */
-        putreg32(getreg32(STM32_CAN1_FFA1R) | mask, STM32_CAN1_FFA1R);
+        putreg32(getreg32(STM32_CAN1_FFA1R) | bit, STM32_CAN1_FFA1R);
     } else {
-        /* Set this filter to FIFO 0 */
-        putreg32(getreg32(STM32_CAN1_FFA1R) & ~mask, STM32_CAN1_FFA1R);
+        putreg32(getreg32(STM32_CAN1_FFA1R) & ~bit, STM32_CAN1_FFA1R);
     }
 
-    /* Enable this filter */
-    putreg32(getreg32(STM32_CAN1_FA1R) | mask, STM32_CAN1_FA1R);
+    putreg32(getreg32(STM32_CAN1_FA1R) | bit, STM32_CAN1_FA1R);
+    putreg32(getreg32(STM32_CAN1_FMR) & ~CAN_FMR_FINIT, STM32_CAN1_FMR);
+}
 
-    /* Clear FINIT to leave initialization mode */
-    putreg32(0, STM32_CAN1_FMR);
+
+void can_clear_filter(uint8_t bank) {
+    putreg32(getreg32(STM32_CAN1_FMR) | CAN_FMR_FINIT, STM32_CAN1_FMR);
+    putreg32(getreg32(STM32_CAN1_FA1R) & ~(1u << bank), STM32_CAN1_FA1R);
+    putreg32(getreg32(STM32_CAN1_FMR) & ~CAN_FMR_FINIT, STM32_CAN1_FMR);
 }

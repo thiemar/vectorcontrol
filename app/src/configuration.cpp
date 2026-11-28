@@ -22,11 +22,8 @@ SOFTWARE.
 
 #include <cstdlib>
 #include <cstring>
-#include <up_progmem.h>
-#include <uavcan/data_type.hpp>
 
 #include "configuration.h"
-#include "hal.h"
 
 
 struct flash_param_values_t {
@@ -36,21 +33,28 @@ struct flash_param_values_t {
 };
 
 
-volatile flash_param_values_t *flash_param_values =
-    (volatile flash_param_values_t*)FLASH_PARAM_ADDRESS;
+/*
+CRC-64-WE (polynomial 0x42F0E1EBA9EA3693, initial value and final XOR all
+ones), the CRC libuavcan's DataTypeSignatureCRC computes, so parameters saved
+by earlier firmware still load.
+*/
+static uint64_t crc64_we_(const uint8_t* data, size_t length) {
+    uint64_t crc = 0xFFFFFFFFFFFFFFFFull;
+    while (length--) {
+        crc ^= uint64_t(*data++) << 56u;
+        for (size_t i = 0; i < 8u; i++) {
+            crc = (crc & (1ull << 63u)) ? (crc << 1u) ^ 0x42F0E1EBA9EA3693ull
+                                         : crc << 1u;
+        }
+    }
+    return crc ^ 0xFFFFFFFFFFFFFFFFull;
+}
 
 
-__attribute__((section(".app_descriptor"),used))
-volatile struct bootloader_app_descriptor
-flash_app_descriptor = {
-    .signature = 0x3030637365445041L,
-    .image_crc = 0L,
-    .image_size = 0L,
-    .vcs_commit = 0L,
-    .major_version = 0u,
-    .minor_version = 1u,
-    .reserved = {0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu}
-};
+static uint64_t flash_param_crc_(const struct flash_param_values_t& values) {
+    return crc64_we_((const uint8_t*)&values.version,
+                     sizeof(values) - sizeof(values.crc));
+}
 
 
 const static struct param_t param_config_[NUM_PARAMS] = {
@@ -162,16 +166,15 @@ const static struct param_t param_config_[NUM_PARAMS] = {
 
 Configuration::Configuration(void) {
     size_t i;
-    uavcan::DataTypeSignatureCRC crc;
-    crc.add((uint8_t*)(FLASH_PARAM_ADDRESS + sizeof(uint64_t)),
-            sizeof(struct flash_param_values_t) - sizeof(uint64_t));
+    struct flash_param_values_t stored;
+    memcpy(&stored, configuration_storage(), sizeof(stored));
 
-    if (crc.get() == flash_param_values->crc &&
-            flash_param_values->version == FLASH_PARAM_VERSION) {
+    if (flash_param_crc_(stored) == stored.crc &&
+            stored.version == FLASH_PARAM_VERSION) {
         for (i = 0; i < NUM_PARAMS; i++) {
-            if (param_config_[i].min_value <= flash_param_values->values[i] &&
-                flash_param_values->values[i] <= param_config_[i].max_value) {
-                params_[i] = flash_param_values->values[i];
+            if (param_config_[i].min_value <= stored.values[i] &&
+                stored.values[i] <= param_config_[i].max_value) {
+                params_[i] = stored.values[i];
             } else {
                 params_[i] = param_config_[i].default_value;
             }
@@ -280,23 +283,14 @@ void Configuration::write_params(void) {
     static_assert(!(sizeof(params_) & 0x3u),
                   "Size of params_ must be a multiple of 4");
 
-    size_t page;
     struct flash_param_values_t new_flash_param_values;
-    uavcan::DataTypeSignatureCRC crc;
 
     memset(&new_flash_param_values, 0xFFu,
            sizeof(struct flash_param_values_t));
     memcpy(new_flash_param_values.values, params_, sizeof(params_));
     new_flash_param_values.version = FLASH_PARAM_VERSION;
+    new_flash_param_values.crc = flash_param_crc_(new_flash_param_values);
 
-    crc.add((uint8_t*)(&new_flash_param_values.version),
-            sizeof(struct flash_param_values_t) - sizeof(uint64_t));
-    new_flash_param_values.crc = crc.get();
-
-    page = up_progmem_getpage((size_t)flash_param_values);
-    /* The erase stalls the main loop; give it a full watchdog period */
-    hal_watchdog_kick();
-    up_progmem_erasepage(page);
-    up_progmem_write((size_t)flash_param_values, &new_flash_param_values,
-                     sizeof(struct flash_param_values_t));
+    configuration_storage_write(&new_flash_param_values,
+                                sizeof(new_flash_param_values));
 }

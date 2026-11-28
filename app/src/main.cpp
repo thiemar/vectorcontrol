@@ -35,36 +35,8 @@ SOFTWARE.
 #include "control.h"
 #include "protection.h"
 #include "configuration.h"
-#include "uavcan.h"
-
-
-#include "uavcan/protocol/param/ExecuteOpcode.hpp"
-#include "uavcan/protocol/param/GetSet.hpp"
-#include "uavcan/protocol/file/BeginFirmwareUpdate.hpp"
-#include "uavcan/protocol/GetNodeInfo.hpp"
-#include "uavcan/protocol/NodeStatus.hpp"
-#include "uavcan/protocol/RestartNode.hpp"
-#include "uavcan/protocol/enumeration/Begin.hpp"
-#include "uavcan/protocol/enumeration/Indication.hpp"
-#include "uavcan/equipment/esc/RawCommand.hpp"
-#include "uavcan/equipment/esc/RPMCommand.hpp"
-#include "uavcan/equipment/esc/Status.hpp"
-#include "thiemar/equipment/esc/Status.hpp"
-#include "uavcan/equipment/indication/BeepCommand.hpp"
-
-
-enum uavcan_dtid_filter_id_t {
-    UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE = 0u,
-    UAVCAN_PROTOCOL_PARAM_GETSET,
-    UAVCAN_PROTOCOL_FILE_BEGINFIRMWAREUPDATE,
-    UAVCAN_PROTOCOL_GETNODEINFO,
-    UAVCAN_PROTOCOL_RESTARTNODE,
-    UAVCAN_PROTOCOL_ENUMERATION_BEGIN,
-    UAVCAN_EQUIPMENT_ESC_RAWCOMMAND,
-    UAVCAN_EQUIPMENT_INDICATION_BEEPCOMMAND
-};
-
-#define ENUMERATION_VELOCITY_THRESHOLD_RAD_PER_S float(2.0 * M_PI * 2.0)
+#include "boot.h"
+#include "node.h"
 
 
 /*
@@ -113,8 +85,9 @@ volatile static float g_enumeration_velocity_rad_per_s;
 volatile static bool g_enumeration_active;
 
 
-/* Written to the firmware image in post-processing */
-extern volatile struct bootloader_app_descriptor flash_app_descriptor;
+/* What the bootloader handed over, and the DroneCAN node */
+static struct boot_info_t g_boot;
+static EscNode g_node;
 
 
 extern "C" int main(void);
@@ -132,12 +105,9 @@ extern "C" void control_cb(
 );
 
 
-static void node_init(uint8_t node_id, Configuration& configuration);
 static void node_run(
-    uint8_t node_id,
     Configuration& configuration,
-    const struct motor_params_t& motor_params,
-    const struct control_params_t& control_params
+    const struct motor_params_t& motor_params
 );
 
 
@@ -240,472 +210,160 @@ void systick_cb(void) {
 }
 
 
-static void node_init(uint8_t node_id, Configuration& configuration) {
-    can_set_dtid_filter(
-        1u, UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE, true,
-        uavcan::protocol::param::ExecuteOpcode::DefaultDataTypeID,
-        node_id);
-    can_set_dtid_filter(
-        1u, UAVCAN_PROTOCOL_PARAM_GETSET, true,
-        uavcan::protocol::param::GetSet::DefaultDataTypeID,
-        node_id);
-    can_set_dtid_filter(
-        1u, UAVCAN_PROTOCOL_FILE_BEGINFIRMWAREUPDATE, true,
-        uavcan::protocol::file::BeginFirmwareUpdate::DefaultDataTypeID,
-        node_id);
-    can_set_dtid_filter(
-        1u, UAVCAN_PROTOCOL_GETNODEINFO, true,
-        uavcan::protocol::GetNodeInfo::DefaultDataTypeID,
-        node_id);
-    can_set_dtid_filter(
-        1u, UAVCAN_PROTOCOL_RESTARTNODE, true,
-        uavcan::protocol::RestartNode::DefaultDataTypeID,
-        node_id);
-    can_set_dtid_filter(
-        1u, UAVCAN_PROTOCOL_ENUMERATION_BEGIN, true,
-        uavcan::protocol::enumeration::Begin::DefaultDataTypeID,
-        node_id);
+/*
+bxCAN filter banks: the messages the node subscribes to go to FIFO 0, and
+service requests addressed to the node to FIFO 1 (none while it has no node
+ID). The node checks everything again; the filters only keep other traffic
+off the CPU.
+*/
+#define NODE_MESSAGE_MASK 0x00FFFF80u   /* data type ID, service flag */
+#define NODE_SERVICE_MASK 0x0000FF80u   /* request flag, destination, service flag */
 
-    can_set_dtid_filter(
-        0u, UAVCAN_EQUIPMENT_ESC_RAWCOMMAND, false,
-        uavcan::equipment::esc::RawCommand::DefaultDataTypeID,
-        node_id);
-    can_set_dtid_filter(
-        0u, UAVCAN_EQUIPMENT_INDICATION_BEEPCOMMAND, false,
-        uavcan::equipment::indication::BeepCommand::DefaultDataTypeID,
-        node_id);
+static void node_set_filters_(uint8_t node_id) {
+    can_set_filter(0u, 0u, uint32_t(UAVCAN_EQUIPMENT_ESC_RAWCOMMAND_ID) << 8u,
+                   NODE_MESSAGE_MASK);
+    can_set_filter(0u, 1u,
+                   uint32_t(UAVCAN_EQUIPMENT_INDICATION_BEEPCOMMAND_ID) << 8u,
+                   NODE_MESSAGE_MASK);
+    can_set_filter(0u, 2u,
+                   uint32_t(UAVCAN_PROTOCOL_DYNAMIC_NODE_ID_ALLOCATION_ID) << 8u,
+                   NODE_MESSAGE_MASK);
+    if (node_id != 0u) {
+        can_set_filter(1u, 3u, 0x8000u | (uint32_t(node_id) << 8u) | 0x80u,
+                       NODE_SERVICE_MASK);
+    } else {
+        can_clear_filter(3u);
+    }
 }
 
 
+/* Microseconds since start, from the millisecond SysTick count */
+static uint64_t node_time_us_(void) {
+    static uint32_t last_ms;
+    static uint64_t time_us;
+    const uint32_t now_ms = g_controller_state.time;
+
+    time_us += uint64_t(uint32_t(now_ms - last_ms)) * 1000u;
+    last_ms = now_ms;
+    return time_us;
+}
+
+
+/* Longest wait for the last response to go out before a restart */
+#define NODE_RESTART_TIMEOUT_MS 1000u
+/* The bootloader counts a boot as good once the node has run this long */
+#define NODE_CONFIRM_BOOT_MS 1000u
+
+
 static void __attribute__((noreturn)) node_run(
-    uint8_t node_id,
     Configuration& configuration,
-    const struct motor_params_t& motor_params,
-    const struct control_params_t& control_params
+    const struct motor_params_t& motor_params
 ) {
+    uint32_t current_time, last_setpoint_update, start_time, restart_time;
+    bool restart_pending;
+    uint8_t filter_id, message[8], filter_node_id;
     size_t length;
-    uint32_t message_id, current_time, node_status_time, esc_status_time,
-             foc_status_time, node_status_interval, esc_status_interval,
-             foc_status_interval, last_setpoint_update, enumeration_deadline;
-    uint8_t filter_id, foc_status_transfer_id, node_status_transfer_id,
-            esc_status_transfer_id, enumeration_indication_transfer_id,
-            esc_index, message[8], broadcast_filter_id, service_filter_id;
-    float value, power_w, to_rpm;
-    bool param_valid, wants_bootloader_restart;
+    uint32_t message_id;
+    uint64_t now_us;
+    float value, to_rpm, beep_frequency_hz, beep_duration_s;
+    bool boot_confirmed;
     struct throttle_command_t throttle;
     struct command_decision_t decision;
-    struct param_t param;
-    struct motor_state_t motor_state;
-    uint16_t foc_status_dtid;
+    struct node_esc_state_t esc;
+    struct node_identity_t identity;
 
-    UAVCANTransferManager broadcast_manager(node_id);
-    UAVCANTransferManager service_manager(node_id);
+    identity.name = boot_board_name;
+    identity.hw_version_major = boot_hw_version_major;
+    identity.hw_version_minor = boot_hw_version_minor;
+    identity.sw_version_major = boot_version_major();
+    identity.sw_version_minor = boot_version_minor();
+    identity.vcs_commit = boot_git_hash();
+    identity.image_crc = boot_image_crc();
+    hal_get_unique_id(identity.unique_id);
 
-    uavcan::equipment::esc::RawCommand raw_cmd;
-    uavcan::equipment::indication::BeepCommand beep_cmd;
-    uavcan::protocol::param::ExecuteOpcode::Request xo_req;
-    uavcan::protocol::param::GetSet::Request gs_req;
-    uavcan::protocol::RestartNode::Request rn_req;
-    uavcan::protocol::enumeration::Begin::Request enum_req;
-
-    foc_status_transfer_id = node_status_transfer_id =
-        esc_status_transfer_id = enumeration_indication_transfer_id = 0u;
-
-    broadcast_filter_id = service_filter_id = 0xFFu;
-
-    foc_status_time = node_status_time = esc_status_time =
-        last_setpoint_update = enumeration_deadline = 0u;
-
-    wants_bootloader_restart = false;
-
-    node_status_interval = 900u;
+    now_us = node_time_us_();
+    if (!g_node.init(configuration, motor_params, identity, g_boot.can_node_id,
+                     g_controller_state.time, now_us)) {
+        /* The arena is sized for the subscriptions: this is a build error */
+        hal_fault_stop();
+    }
+    filter_node_id = g_node.node_id();
+    node_set_filters_(filter_node_id);
 
     to_rpm = float(60.0 / M_PI) / float(motor_params.num_poles);
+    last_setpoint_update = restart_time = 0u;
+    restart_pending = false;
+    start_time = g_controller_state.time;
+    boot_confirmed = false;
 
     while (true) {
         /* The main loop runs continuously; a stall resets the chip */
         hal_watchdog_kick();
 
         current_time = g_controller_state.time;
-        throttle.received = false;
-        throttle.raw = 0;
+        now_us = node_time_us_();
 
-        /* Allow UAVCAN parameters to be changed without restarting */
-        esc_index = (uint8_t)
-            configuration.get_param_value_by_index(PARAM_UAVCAN_ESC_INDEX);
-        foc_status_dtid = (uint16_t)
-            configuration.get_param_value_by_index(PARAM_THIEMAR_STATUS_ID);
-        esc_status_interval = (uint32_t)(
-            configuration.get_param_value_by_index(
-            PARAM_UAVCAN_ESCSTATUS_INTERVAL) * 0.001f);
-        foc_status_interval = (uint32_t)(
-            configuration.get_param_value_by_index(
-            PARAM_THIEMAR_STATUS_INTERVAL) * 0.001f);
+        /* Sample the ESC state for the node's status messages */
+        const struct motor_state_t motor_state =
+            const_cast<struct motor_state_t&>(g_motor_state);
+        uint32_t fault_detail = hal_get_fault_detail();
+        if (!fault_detail) {
+            fault_detail = g_controller_state.fault_detail;
+        }
+        esc.mode = g_controller_state.mode;
+        esc.fault = g_controller_state.fault;
+        esc.fault_detail = (uint16_t)fault_detail;
+        esc.i_dq_a[0] = motor_state.i_dq_a[0];
+        esc.i_dq_a[1] = motor_state.i_dq_a[1];
+        esc.v_dq_v[0] = motor_state.v_dq_v[0];
+        esc.v_dq_v[1] = motor_state.v_dq_v[1];
+        esc.current_setpoint_a = g_controller_state.current_setpoint;
+        esc.angle_rad = motor_state.angle_rad;
+        esc.angular_velocity_rad_per_s = motor_state.angular_velocity_rad_per_s;
+        esc.enumeration_velocity_rad_per_s = g_enumeration_velocity_rad_per_s;
+        esc.vbus_v = g_vbus_v;
+        esc.temperature_degc = hal_get_temperature_degc();
+        g_node.update(esc, now_us);
 
-        /*
-        Check for UAVCAN commands (FIFO 0) -- these are all broadcasts
-        */
-        while (can_rx(0u, &filter_id, &message_id, &length, message)) {
-            uavcan::TransferCRC crc;
-            /* Filter IDs are per-FIFO, so convert this back to the bank index */
-            filter_id = (uint8_t)(filter_id + UAVCAN_EQUIPMENT_ESC_RAWCOMMAND);
-
-            switch (filter_id) {
-                case UAVCAN_EQUIPMENT_ESC_RAWCOMMAND:
-                    crc = uavcan::equipment::esc::RawCommand::getDataTypeSignature().toTransferCRC();
-                    break;
-                case UAVCAN_EQUIPMENT_INDICATION_BEEPCOMMAND:
-                    crc = uavcan::equipment::indication::BeepCommand::getDataTypeSignature().toTransferCRC();
-                    break;
-                default:
-                    break;
-            }
-            broadcast_manager.receive_frame(current_time, message_id, crc,
-                                            length, message);
-
-            if (broadcast_manager.is_rx_done()) {
-                broadcast_filter_id = filter_id;
-                break;
-            }
+        /* The service filter follows the node ID once allocation gives one */
+        if (g_node.node_id() != filter_node_id) {
+            filter_node_id = g_node.node_id();
+            node_set_filters_(filter_node_id);
         }
 
-        if (broadcast_manager.is_rx_done()) {
-            if (broadcast_filter_id == UAVCAN_EQUIPMENT_ESC_RAWCOMMAND &&
-                    broadcast_manager.decode(raw_cmd) &&
-                    esc_index < raw_cmd.cmd.size()) {
-                /* Zero is a command too: it means stop (see command.cpp) */
-                throttle.received = true;
-                throttle.raw = int16_t(raw_cmd.cmd[esc_index]);
-            } else if (broadcast_filter_id ==
-                            UAVCAN_EQUIPMENT_INDICATION_BEEPCOMMAND &&
-                       broadcast_manager.decode(beep_cmd)) {
-                /* Set up audio generation */
-                g_audio_state.off_time = uint32_t(beep_cmd.duration *
-                                                  (1.0f / hal_control_t_s));
-                g_audio_state.angular_velocity_rad_per_u =
-                    float(2.0 * M_PI) * hal_control_t_s *
-                    std::max(100.0f, beep_cmd.frequency);
-                g_audio_state.volume_v = motor_params.accel_voltage_v;
-            }
-
-            broadcast_manager.receive_acknowledge();
-        }
-
-        /*
-        Check for UAVCAN service requests (FIFO 1) -- only process if the
-        first byte of the data is the local node ID
-        */
-        while (can_rx(1u, &filter_id, &message_id, &length, message)) {
-            uavcan::TransferCRC crc;
-            switch (filter_id) {
-                case UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE:
-                    crc = uavcan::protocol::param::ExecuteOpcode::getDataTypeSignature().toTransferCRC();
-                    break;
-                case UAVCAN_PROTOCOL_PARAM_GETSET:
-                    crc = uavcan::protocol::param::GetSet::getDataTypeSignature().toTransferCRC();
-                    break;
-                case UAVCAN_PROTOCOL_FILE_BEGINFIRMWAREUPDATE:
-                    crc = uavcan::protocol::file::BeginFirmwareUpdate::getDataTypeSignature().toTransferCRC();
-                    break;
-                case UAVCAN_PROTOCOL_GETNODEINFO:
-                    crc = uavcan::protocol::GetNodeInfo::getDataTypeSignature().toTransferCRC();
-                    break;
-                case UAVCAN_PROTOCOL_RESTARTNODE:
-                    crc = uavcan::protocol::RestartNode::getDataTypeSignature().toTransferCRC();
-                    break;
-                case UAVCAN_PROTOCOL_ENUMERATION_BEGIN:
-                    crc = uavcan::protocol::enumeration::Begin::getDataTypeSignature().toTransferCRC();
-                    break;
-                default:
-                    break;
-            }
-            service_manager.receive_frame(current_time, message_id, crc,
-                                          length, message);
-
-            if (service_manager.is_rx_done()) {
-                service_filter_id = filter_id;
-                break;
+        /* Received frames: messages (FIFO 0), then requests (FIFO 1) */
+        for (uint8_t fifo = 0u; fifo < 2u; fifo++) {
+            while (can_rx(fifo, &filter_id, &message_id, &length, message)) {
+                g_node.receive(message_id, message, length, now_us);
             }
         }
 
         /*
-        Don't process service requests until the last service response is
-        completely sent, to avoid overwriting the TX buffer.
+        Frames to send, in queue order: the mailboxes are sent in the order
+        they were filled (TXFP), so a multi-frame transfer stays in order.
         */
-        if (service_manager.is_rx_done() && service_manager.is_tx_done()) {
-            if (service_filter_id == UAVCAN_PROTOCOL_PARAM_EXECUTEOPCODE &&
-                    service_manager.decode(xo_req)) {
-                /*
-                Return OK if the opcode is understood and the controller is
-                stopped, otherwise reject.
-                */
-                uavcan::protocol::param::ExecuteOpcode::Response xo_resp;
-                xo_resp.ok = false;
-                if (g_controller_state.mode == CONTROLLER_STOPPED &&
-                        xo_req.opcode == xo_req.OPCODE_SAVE) {
-                    configuration.write_params();
-                    xo_resp.ok = true;
-                } else if (g_controller_state.mode == CONTROLLER_STOPPED &&
-                           xo_req.opcode == xo_req.OPCODE_ERASE) {
-                    /*
-                    Set all parameters to default values, then erase the flash
-                    */
-                    configuration.reset_params();
-                    configuration.write_params();
-                    xo_resp.ok = true;
-                }
-                service_manager.encode_response<uavcan::protocol::param::ExecuteOpcode>(xo_resp);
-            } else if (service_filter_id == UAVCAN_PROTOCOL_PARAM_GETSET &&
-                       service_manager.decode(gs_req)) {
-                uavcan::protocol::param::GetSet::Response resp;
-
-                if (!gs_req.name.empty()) {
-                    param_valid = configuration.get_param_by_name(
-                        param, gs_req.name.c_str());
-                } else {
-                    param_valid = configuration.get_param_by_index(
-                        param, (uint8_t)gs_req.index);
-                }
-
-                if (param_valid) {
-                    if (param.public_type == PARAM_TYPE_FLOAT && !gs_req.name.empty() &&
-                            gs_req.value.is(uavcan::protocol::param::Value::Tag::real_value)) {
-                        value = gs_req.value.to<uavcan::protocol::param::Value::Tag::real_value>();
-                        configuration.set_param_value_by_index(param.index,
-                                                               value);
-                    } else if (param.public_type == PARAM_TYPE_INT && !gs_req.name.empty() &&
-                            gs_req.value.is(uavcan::protocol::param::Value::Tag::integer_value)) {
-                        value = (float)((int32_t)gs_req.value.to<uavcan::protocol::param::Value::Tag::integer_value>());
-                        configuration.set_param_value_by_index(param.index,
-                                                               value);
-                    }
-
-                    value = configuration.get_param_value_by_index(
-                        param.index);
-
-                    resp.name = (const char*)param.name;
-                    if (param.public_type == PARAM_TYPE_FLOAT) {
-                        resp.value.to<uavcan::protocol::param::Value::Tag::real_value>() = value;
-                        resp.default_value.to<uavcan::protocol::param::Value::Tag::real_value>() = param.default_value;
-                        resp.min_value.to<uavcan::protocol::param::NumericValue::Tag::real_value>() = param.min_value;
-                        resp.max_value.to<uavcan::protocol::param::NumericValue::Tag::real_value>() = param.max_value;
-                    } else if (param.public_type == PARAM_TYPE_INT) {
-                        resp.value.to<uavcan::protocol::param::Value::Tag::integer_value>() = (int32_t)value;
-                        resp.default_value.to<uavcan::protocol::param::Value::Tag::integer_value>() = (int32_t)param.default_value;
-                        resp.min_value.to<uavcan::protocol::param::NumericValue::Tag::integer_value>() = (int32_t)param.min_value;
-                        resp.max_value.to<uavcan::protocol::param::NumericValue::Tag::integer_value>() = (int32_t)param.max_value;
-                    }
-                }
-
-                service_manager.encode_response<uavcan::protocol::param::GetSet>(resp);
-            } else if (service_filter_id == UAVCAN_PROTOCOL_FILE_BEGINFIRMWAREUPDATE) {
-                uavcan::protocol::file::BeginFirmwareUpdate::Response resp;
-
-                /*
-                Don't actually need to decode since we don't care about the
-                request data
-                */
-                if (g_controller_state.mode == CONTROLLER_STOPPED) {
-                    resp.error = resp.ERROR_OK;
-                    wants_bootloader_restart = true;
-                } else {
-                    resp.error = resp.ERROR_INVALID_MODE;
-                }
-                service_manager.encode_response<uavcan::protocol::file::BeginFirmwareUpdate>(resp);
-            } else if (service_filter_id == UAVCAN_PROTOCOL_GETNODEINFO) {
-                uavcan::protocol::GetNodeInfo::Response resp;
-
-                /* Empty request so don't need to decode */
-                resp.status.uptime_sec = current_time / 1000u;
-                resp.status.health = g_controller_state.fault ?
-                    resp.status.HEALTH_CRITICAL :
-                    resp.status.HEALTH_OK;
-                resp.status.mode = resp.status.MODE_OPERATIONAL;
-                resp.status.sub_mode = 0u;
-                resp.status.vendor_specific_status_code =
-                    (uint16_t)g_controller_state.mode;
-                resp.software_version.major =
-                    flash_app_descriptor.major_version;
-                resp.software_version.minor =
-                    flash_app_descriptor.minor_version;
-                resp.software_version.optional_field_flags =
-                    resp.software_version.OPTIONAL_FIELD_FLAG_VCS_COMMIT |
-                    resp.software_version.OPTIONAL_FIELD_FLAG_IMAGE_CRC;
-                resp.software_version.vcs_commit =
-                    flash_app_descriptor.vcs_commit;
-                resp.software_version.image_crc =
-                    flash_app_descriptor.image_crc;
-                resp.hardware_version.major = HW_VERSION_MAJOR;
-                resp.hardware_version.minor = HW_VERSION_MINOR;
-                /* Set the unique ID */
-                memset(resp.hardware_version.unique_id.begin(), 0u,
-                       resp.hardware_version.unique_id.size());
-                memcpy(resp.hardware_version.unique_id.begin(),
-                       (uint8_t*)0x1ffff7ac, 12u);
-                /* Set the hardware name */
-                resp.name = HW_UAVCAN_NAME;
-
-                service_manager.encode_response<uavcan::protocol::GetNodeInfo>(resp);
-            } else if (service_filter_id == UAVCAN_PROTOCOL_RESTARTNODE &&
-                    service_manager.decode(rn_req)) {
-                uavcan::protocol::RestartNode::Response resp;
-
-                /*
-                Restart if the magic number is correct and the controller is
-                currently stopped, otherwise reject.
-                */
-                if (g_controller_state.mode == CONTROLLER_STOPPED &&
-                        rn_req.magic_number == rn_req.MAGIC_NUMBER) {
-                    resp.ok = true;
-                    wants_bootloader_restart = true;
-                } else {
-                    resp.ok = false;
-                }
-                service_manager.encode_response<uavcan::protocol::RestartNode>(resp);
-            } else if (service_filter_id == UAVCAN_PROTOCOL_ENUMERATION_BEGIN &&
-                    service_manager.decode(enum_req)) {
-                uavcan::protocol::enumeration::Begin::Response resp;
-
-                /*
-                We only support enumeration for the esc_index property, and
-                only while the controller is stopped.
-                */
-                if (g_controller_state.mode != CONTROLLER_STOPPED) {
-                    resp.error = resp.ERROR_INVALID_MODE;
-                } else if (enum_req.parameter_name != "esc_index") {
-                    resp.error = resp.ERROR_INVALID_PARAMETER;
-                } else {
-                    /* All fine, start enumeration */
-                    resp.error = resp.ERROR_OK;
-                    enumeration_deadline =
-                        current_time + 1000 * enum_req.timeout_sec;
-                    g_enumeration_active = true;
-                }
-                service_manager.encode_response<uavcan::protocol::enumeration::Begin>(resp);
-            }
-
-            service_manager.receive_acknowledge();
+        int mailbox;
+        const dc_frame_t* frame;
+        while ((mailbox = can_free_mailbox()) >= 0 &&
+               (frame = g_node.peek(now_us)) != NULL) {
+            can_tx((uint8_t)mailbox, frame->id, frame->len, frame->data);
+            g_node.pop();
         }
 
-        /* Transmit service responses if available */
-        if (can_is_ready(1u) &&
-                service_manager.transmit_frame(message_id, length, message)) {
-            can_tx(1u, message_id, length, message);
+        /* Throttle and beep commands */
+        throttle.received = g_node.take_throttle(throttle.raw);
+        if (!throttle.received) {
+            throttle.raw = 0;
         }
-
-        if (broadcast_manager.is_tx_done() && service_manager.is_tx_done() &&
-                !service_manager.is_rx_in_progress(current_time)) {
-            motor_state = const_cast<struct motor_state_t&>(g_motor_state);
-
-            if (foc_status_interval && current_time - foc_status_time >=
-                    foc_status_interval) {
-                thiemar::equipment::esc::Status msg;
-
-                msg.i_dq[0] = motor_state.i_dq_a[0];
-                msg.i_dq[1] = motor_state.i_dq_a[1];
-                msg.i_setpoint = g_controller_state.current_setpoint;
-
-                msg.v_dq[0] = motor_state.v_dq_v[0];
-                msg.v_dq[1] = motor_state.v_dq_v[1];
-
-                msg.angle = motor_state.angle_rad;
-
-                msg.esc_index = esc_index;
-
-                broadcast_manager.encode_message(
-                    foc_status_transfer_id++, foc_status_dtid, msg);
-                foc_status_time = current_time;
-            } else if (esc_status_interval &&
-                    current_time - esc_status_time >= esc_status_interval) {
-                uavcan::equipment::esc::Status msg;
-
-                power_w = __VSQRTF(
-                    (motor_state.i_dq_a[0] * motor_state.i_dq_a[0] +
-                     motor_state.i_dq_a[1] * motor_state.i_dq_a[1]) *
-                    (motor_state.v_dq_v[0] * motor_state.v_dq_v[0] +
-                     motor_state.v_dq_v[1] * motor_state.v_dq_v[1])
-                );
-
-                msg.voltage = g_vbus_v;
-                msg.current = power_w / g_vbus_v;
-                /*
-                If Q current has opposite sign to Q voltage, the flow is
-                reversed due to regenerative braking.
-                */
-                if (motor_state.i_dq_a[1] * motor_state.v_dq_v[1] < 0.0f) {
-                    msg.current = -msg.current;
-                }
-
-                msg.temperature = 273.15f + hal_get_temperature_degc();
-                msg.rpm = int32_t(g_motor_state.angular_velocity_rad_per_s *
-                                  to_rpm);
-                msg.power_rating_pct = uint8_t(100.0f * power_w /
-                                               (motor_params.max_current_a *
-                                                motor_params.max_voltage_v));
-                msg.esc_index = esc_index;
-
-                broadcast_manager.encode_message(
-                    esc_status_transfer_id++, msg);
-                esc_status_time = current_time;
-            } else if (current_time - node_status_time >=
-                        node_status_interval) {
-                uavcan::protocol::NodeStatus msg;
-
-                uint32_t fault_detail = hal_get_fault_detail();
-
-                msg.uptime_sec = current_time / 1000u;
-                msg.health = g_controller_state.fault ?
-                    msg.HEALTH_CRITICAL :
-                    msg.HEALTH_OK;
-                msg.mode = msg.MODE_OPERATIONAL;
-                msg.sub_mode = 0u;
-
-                if (g_controller_state.fault) {
-                    if (!fault_detail) {
-                        fault_detail = g_controller_state.fault_detail;
-                    }
-                    msg.vendor_specific_status_code = (uint16_t)fault_detail;
-                } else {
-                    msg.vendor_specific_status_code =
-                        (uint16_t)g_controller_state.mode;
-                }
-
-                broadcast_manager.encode_message(
-                    node_status_transfer_id++, msg);
-                node_status_time = current_time;
-            } else if (g_enumeration_active &&
-                    std::abs(g_enumeration_velocity_rad_per_s) >
-                        ENUMERATION_VELOCITY_THRESHOLD_RAD_PER_S) {
-                /*
-                Change rotation direction if the enumerated direction was
-                negative
-                */
-                if (g_enumeration_velocity_rad_per_s < 0.0f) {
-                    value = configuration.get_param_value_by_index(
-                        PARAM_CONTROL_DIRECTION);
-                    configuration.set_param_value_by_index(
-                        PARAM_CONTROL_DIRECTION, value == 0.0f ? 1.0f : 0.0f);
-                }
-
-                uavcan::protocol::enumeration::Indication msg;
-                msg.parameter_name = "esc_index";
-                broadcast_manager.encode_message(
-                    enumeration_indication_transfer_id++, msg);
-
-                /*
-                Reset enumeration velocity to avoid sending another message
-                straight away
-                */
-                g_enumeration_active = false;
-                g_enumeration_velocity_rad_per_s = 0.0f;
-            }
+        if (g_node.take_beep(beep_frequency_hz, beep_duration_s)) {
+            g_audio_state.off_time =
+                uint32_t(beep_duration_s * (1.0f / hal_control_t_s));
+            g_audio_state.angular_velocity_rad_per_u =
+                float(2.0 * M_PI) * hal_control_t_s *
+                std::max(100.0f, beep_frequency_hz);
+            g_audio_state.volume_v = motor_params.accel_voltage_v;
         }
-
-        /* Transmit broadcast CAN frames if available */
-        if (can_is_ready(0u) &&
-                broadcast_manager.transmit_frame(message_id, length, message)) {
-            can_tx(0u, message_id, length, message);
-        }
+        g_enumeration_active = g_node.enumeration_active();
 
         /*
         Update the controller mode and setpoint, unless the motor is currently
@@ -733,25 +391,39 @@ static void __attribute__((noreturn)) node_run(
         */
         if (g_phi_v_s_per_rad > 0.0f &&
                 g_controller_state.mode == CONTROLLER_VOLTAGE) {
-            configuration.set_param_value_by_index(
-                PARAM_MOTOR_KV, to_rpm / g_phi_v_s_per_rad);
+            value = to_rpm / g_phi_v_s_per_rad;
+            configuration.set_param_value_by_index(PARAM_MOTOR_KV, value);
         }
 
-        /* Stop enumeration if the deadline has expired */
-        if (enumeration_deadline < current_time) {
-            g_enumeration_active = false;
+        /* The application runs: the bootloader stops counting failed boots */
+        if (!boot_confirmed &&
+                current_time - start_time >= NODE_CONFIRM_BOOT_MS) {
+            boot_confirm();
+            boot_confirmed = true;
         }
 
         /*
-        Only restart into the bootloader if the acknowledgement message has
-        been sent, and we're otherwise unoccupied.
+        RestartNode and BeginFirmwareUpdate: once stopped and the response is
+        out (or it could not be sent in time), stop the bridge and reset; for
+        an update, the bootloader fetches the image from the server at once.
         */
-        if (g_controller_state.mode == CONTROLLER_STOPPED &&
-                broadcast_manager.is_tx_done() && can_is_ready(0u) &&
-                service_manager.is_tx_done() && can_is_ready(1u) &&
-                wants_bootloader_restart) {
-            g_controller_state.fault = true;
-            hal_restart();
+        const enum node_restart_t restart = g_node.restart_request();
+        if (restart != NODE_RESTART_NONE &&
+                g_controller_state.mode == CONTROLLER_STOPPED) {
+            if (!restart_pending) {
+                restart_pending = true;
+                restart_time = current_time;
+            }
+            if ((g_node.tx_empty() && can_tx_idle()) ||
+                    current_time - restart_time >= NODE_RESTART_TIMEOUT_MS) {
+                g_controller_state.fault = true;
+                if (restart == NODE_RESTART_FIRMWARE_UPDATE) {
+                    boot_request_update(g_node.node_id(), g_boot.can_bitrate,
+                                        g_node.update_server(),
+                                        g_node.update_path());
+                }
+                hal_restart();
+            }
         }
     }
 }
@@ -761,9 +433,11 @@ int main(void) {
     struct control_params_t control_params;
     struct motor_params_t motor_params;
     float temp;
-    uint8_t node_id;
 
-    hal_reset();
+    /* First, before anything can overwrite it: what the bootloader found */
+    boot_read_handoff(g_boot);
+
+    hal_reset(g_boot.can_bitrate);
     hal_set_low_frequency_callback(systick_cb);
 
     /* From here on a stalled main loop or a fault resets the chip */
@@ -856,7 +530,5 @@ int main(void) {
     */
     hal_set_high_frequency_callback(control_cb);
 
-    node_id = hal_get_can_node_id();
-    node_init(node_id, configuration);
-    node_run(node_id, configuration, motor_params, control_params);
+    node_run(configuration, motor_params);
 }

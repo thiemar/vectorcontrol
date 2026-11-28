@@ -34,10 +34,8 @@
 /*
  * @file config.h
  *
- * bootloader definitions that configures the behavior and options
- * of the Boot loader
- * This file is relies on the parent folder's boot_config.h file and defines
- * different usages of the hardware for bootloading
+ * Board configuration, force-included into every firmware source: chip and
+ * clock settings, flash layout, pins, motor defaults and protection limits
  */
 
 
@@ -275,84 +273,18 @@
  * Pre-processor Definitions
  ****************************************************************************/
 
-#define OPT_PREFERRED_NODE_ID ANY_NODE_ID
-
-//todo:wrap OPT_x in in ifdefs for command line definitions
-#define OPT_TBOOT_MS            2000
-#define OPT_NODE_STATUS_RATE_MS 800
-#define OPT_NODE_INFO_RATE_MS   50
-#define OPT_BL_NUMBER_TIMERS    7
-
 /*
- *  This Option set is set to 1 ensure a provider of firmware has an
- *  opportunity update the node's firmware.
- *  This Option is the default policy and can be overridden by
- *  a jumper
- *  When this Policy is set, the node will ignore tboot and
- *  wait indefinitely for a GetNodeInfo request before booting.
- *
- *  OPT_WAIT_FOR_GETNODEINFO_JUMPER_GPIO_INVERT is used to allow
- *  the polarity of the jumper to be True Active
- *
- *  wait  OPT_WAIT_FOR_GETNODEINFO  OPT_WAIT_FOR_GETNODEINFO_JUMPER_GPIO
- *                                                 Jumper
- *   yes           1                       0         x
- *   yes           1                       1       Active
- *   no            1                       1       Not Active
- *   no            0                       0         X
- *   yes           0                       1       Active
- *   no            0                       1       Not Active
- *
- */
-#define OPT_WAIT_FOR_GETNODEINFO                    0
-#define OPT_WAIT_FOR_GETNODEINFO_JUMPER_GPIO        1
-#define OPT_WAIT_FOR_GETNODEINFO_JUMPER_GPIO_INVERT 0
-
-#define OPT_ENABLE_WD           1
-
-#define OPT_RESTART_TIMEOUT_MS 20000u
-
-/* Reserved for the Booloader */
-#define OPT_BOOTLOADER_SIZE_IN_K (1024*16)
-
-/* Reserved for the application out of the total
- * system flash minus the BOOTLOADER_SIZE_IN_K
- */
-#define OPT_APPLICATION_RESERVER_IN_K    (32*1024) /* Parameters will use the 2nd, 3rd 16KiB sectors*/
-
-#define OPT_APPLICATION_IMAGE_OFFSET    (OPT_BOOTLOADER_SIZE_IN_K + OPT_APPLICATION_RESERVER_IN_K)
-#define OPT_APPLICATION_IMAGE_LENGTH    (FLASH_SIZE-(OPT_BOOTLOADER_SIZE_IN_K+OPT_APPLICATION_RESERVER_IN_K))
-
+Flash (512 KiB: sectors of 4 x 16, 64 and 3 x 128 KiB): the µBL bootloader in
+sector 0, the parameters in sectors 1-2 and the application in sectors 3-7
+(boards/<board>/mubl/board.h). The bootloader never writes the parameters.
+*/
 #define FLASH_BASE              STM32_FLASH_BASE
 #define FLASH_NUMBER_PAGES      STM32_FLASH_NPAGES
 #define FLASH_PAGE_SIZE         STM32_FLASH_PAGESIZE
 #define FLASH_SIZE              ((4*16*1024) + (1*64*1024) + (3*128*1024))
 
-/*
- *
-512 KiB of flash:
-
-* 16 KiB bootloader region (stubbed out in default image) at 0x08000000
-* 32 KiB parameter area starting at 0x08004000
-* Up to 464 KiB main application area starting at 0x0800C000
-*/
-#define FLASH_PARAM_ADDRESS (FLASH_BASE + OPT_BOOTLOADER_SIZE_IN_K)
-#define FLASH_PARAM_LENGTH  OPT_APPLICATION_RESERVER_IN_K
-
-#define APPLICATION_LOAD_ADDRESS (FLASH_BASE + OPT_APPLICATION_IMAGE_OFFSET)
-#define APPLICATION_SIZE (FLASH_SIZE-OPT_APPLICATION_IMAGE_OFFSET)
-#define APPLICATION_LAST_8BIT_ADDRRESS  ((uint8_t *)((APPLICATION_LOAD_ADDRESS+APPLICATION_SIZE)-sizeof(uint8_t)))
-#define APPLICATION_LAST_32BIT_ADDRRESS ((uint32_t *)((APPLICATION_LOAD_ADDRESS+APPLICATION_SIZE)-sizeof(uint32_t)))
-#define APPLICATION_LAST_64BIT_ADDRRESS ((uint64_t *)((APPLICATION_LOAD_ADDRESS+APPLICATION_SIZE)-sizeof(uint64_t)))
-
-/* If this board uses big flash that have large sectors */
-
-#if defined(CONFIG_STM32_FLASH_CONFIG_E) || \
-   defined(CONFIG_STM32_FLASH_CONFIG_F) || \
-   defined(CONFIG_STM32_FLASH_CONFIG_G) || \
-   defined(CONFIG_STM32_FLASH_CONFIG_I)
-#define OPT_USE_YIELD
-#endif
+#define FLASH_PARAM_ADDRESS (FLASH_BASE + 16 * 1024)
+#define FLASH_PARAM_LENGTH  (32 * 1024)
 
 #if STM32_NSPI < 1
 #  undef CONFIG_STM32_SPI1
@@ -630,126 +562,6 @@ inline static void board_initialize(void)
     stm32_configgpio(GPIO_EN_GATE);
     stm32_configgpio(GPIO_DC_CAL);
     stm32_configgpio(GPIO_GAIN);
-}
-
-/************************************************************************************
- * Name: board_deinitialize
- *
- * Description:
- *   This function is called by the bootloader code prior to booting
- *   the application. Is should place the HW into an benign initialized state.
- *
- ************************************************************************************/
-
-inline static void board_deinitialize(void)
-{
-}
-
-/****************************************************************************
- * Name: board_get_product_name
- *
- * Description:
- *   Called to retrieve the product name. The returned value is a assumed
- *   to be written to a pascal style string that will be length prefixed
- *   and not null terminated
- *
- * Input Parameters:
- *    product_name - A pointer to a buffer to write the name.
- *    maxlen       - The maximum number of charter that can be written
- *
- * Returned Value:
- *   The length of characters written to the buffer.
- *
- ****************************************************************************/
-
-inline static uint8_t board_get_product_name(uint8_t *product_name, size_t maxlen)
-{
-    assert(maxlen > sizeof(HW_UAVCAN_NAME)-1);
-    memcpy(product_name, HW_UAVCAN_NAME, sizeof(HW_UAVCAN_NAME)-1);
-    return sizeof(HW_UAVCAN_NAME)-1;
-}
-
-/****************************************************************************
- * Name: board_get_hardware_version
- *
- * Description:
- *   Called to retrieve the hardware version information.
- *
- * Input Parameters:
- *    major - A pointer to the major hardware version field.
- *    minor - A pointer to the minor hardware version field.
- *    unique_id - A pointer to the 16-byte unique ID field
- *    coa_length - A pointer to the 8-bit length field for the COA
- *    coa - A pointer to the COA field, with a maximum length of 255 bytes
- *
- * Returned Value:
- *   None
- *
- ****************************************************************************/
-
-inline static void board_get_hardware_version(uint8_t *major, uint8_t *minor,
-    uint8_t unique_id[16], uint8_t *coa_length, uint8_t *coa)
-{
-    *major = HW_VERSION_MAJOR;
-    *minor = HW_VERSION_MINOR;
-    *coa_length = 0u;
-
-    memset(unique_id, 0, 16u);
-    memcpy(unique_id, (void *)STM32_SYSMEM_UID, 12u);
-}
-
-/****************************************************************************
- * Name: board_indicate
- *
- * Description:
- *   Provides User feedback to indicate the state of the bootloader
- *   on board specific  hardware.
- *
- * Input Parameters:
- *    indication - A member of the uiindication_t
- *
- * Returned Value:
- *   None
- *
- ****************************************************************************/
-
-typedef enum {
-    off,
-    reset,
-    autobaud_start,
-    autobaud_end,
-    allocation_start,
-    allocation_end,
-    fw_update_start,
-    fw_update_erase_fail,
-    fw_update_invalid_response,
-    fw_update_timeout,
-    fw_update_invalid_crc,
-    jump_to_app,
-} uiindication_t;
-
-inline static void board_indicate(uiindication_t indication)
-{
-}
-
-/****************************************************************************
- * Name: board_should_wait_for_getnodeinfo
- *
- * Description:
- *   Returns 1 if the board should wait for a GetNodeInfo request before
- *   booting, or 0 if boot should proceed anyway.
- *
- * Input Parameters:
- *    None
- *
- * Returned Value:
- *    1 if the board should wait for GetNodeInfo, 0 otherwise
- *
- ****************************************************************************/
-
-inline static uint8_t board_should_wait_for_getnodeinfo(void)
-{
-    return 1u;
 }
 
 #undef EXTERN

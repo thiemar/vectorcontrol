@@ -68,10 +68,18 @@ bool can_rx(
     size_t *length,
     uint8_t *message
 );
-void can_set_dtid_filter(
+/* An empty transmit mailbox, or -1 if all three are busy */
+int can_free_mailbox(void);
+/* Every transmit mailbox is empty (sent or aborted) */
+bool can_tx_idle(void);
+/*
+Receive extended frames whose 29-bit ID matches `id` in the bits set in
+`mask` into `fifo`, with filter bank `bank`.
+*/
+void can_set_filter(
     uint8_t fifo,
-    uint8_t filter_id,
-    bool is_service,
-    uint16_t dtid,
-    uint8_t node_id
+    uint8_t bank,
+    uint32_t id,
+    uint32_t mask
 );
+void can_clear_filter(uint8_t bank);

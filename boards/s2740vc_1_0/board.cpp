@@ -636,7 +636,7 @@ static bool hal_adc_periodic_() {
 }
 
 
-void hal_reset(void) {
+void hal_reset(uint32_t can_bitrate) {
     /* Clear out state */
     pwm_state_ = HAL_PWM_STATE_OFF;
     board_vbus_lsb_ = 0;
@@ -647,14 +647,11 @@ void hal_reset(void) {
     hal_init_sys_();
 
     /*
-    Read bootloader auto-baud and node ID values, then set up the node. We've
-    just come from the bootloader, so CAN must already be configured
-    correctly.
+    CAN at the bit rate the bootloader detected (main.cpp, boot.h); the
+    bootloader reset the peripheral, and board_initialize enabled its clock
+    and pins.
     */
-    if (!bootloader_read(&bootloader_app_shared_)) {
-        up_systemreset();
-    }
-    can_init(bootloader_app_shared_.bus_speed);
+    can_init((int)can_bitrate);
 
     /* Initialize timer, DMA and ADC */
     hal_init_tim_();

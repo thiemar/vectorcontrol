@@ -1,6 +1,7 @@
 # Pixhawk ESC 1.6 (STM32F446, DRV8302)
 set(VC_CHIP stm32f446)
 set(VC_CPU_FLAGS -mthumb -mcpu=cortex-m4 -mfloat-abi=hard -mfpu=fpv4-sp-d16)
-set(VC_UAVCAN_NAME "org.pixhawk.px4esc-v1")
-set(VC_HW_VERSION_MAJOR 1)
-set(VC_HW_VERSION_MINOR 6)
+# Name, board ID, hardware version and the flash layout: mubl/board.h (the µBL board file)
+# µBL's region (MUBL_BL_SIZE) runs up to the application and so covers the parameter sectors;
+# µBL itself must stay in sector 0.
+set(VC_BOOTLOADER_MAX_SIZE 16384)

@@ -29,19 +29,19 @@ SOFTWARE.
 #define PARAM_NAME_MAX_LEN 92u
 
 
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include "fixed.h"
 
 
-struct bootloader_app_descriptor {
-    uint64_t signature;
-    uint64_t image_crc;
-    uint32_t image_size;
-    uint32_t vcs_commit;
-    uint8_t major_version;
-    uint8_t minor_version;
-    uint8_t reserved[6];
-} __attribute__((packed));
+/*
+Parameter storage, provided by the HAL (the flash at FLASH_PARAM_ADDRESS in
+the board's board.h) or by the host tests: the stored block, read in place,
+and a write that erases the storage and programs `size` bytes.
+*/
+const void* configuration_storage(void);
+void configuration_storage_write(const void* data, size_t size);
 
 
 /* Up to */

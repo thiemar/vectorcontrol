@@ -53,33 +53,12 @@ extern const float hal_control_t_s;
 
 
 /* Public interface */
-void hal_reset(void);
+/* Start the hardware; CAN at `can_bitrate` (bit/s) */
+void hal_reset(uint32_t can_bitrate);
 void hal_set_pwm_state(enum hal_pwm_state_t state);
 void hal_set_pwm_reverse(bool reverse);
-enum hal_status_t hal_transmit_can_message(
-    uint8_t mailbox,
-    uint32_t message_id,
-    size_t length,
-    const uint8_t *message
-);
-enum hal_status_t hal_receive_can_message(
-    uint8_t fifo,
-    uint8_t *filter_id,
-    uint32_t *message_id,
-    size_t *length,
-    uint8_t *message
-);
-void hal_set_can_dtid_filter(
-    uint8_t fifo,
-    uint8_t filter_id,
-    bool is_service,
-    uint16_t dtid,
-    uint8_t node_id
-);
-uint8_t hal_get_can_node_id(void);
-bool hal_is_can_ready(uint8_t mailbox);
-void hal_disable_can_transmit(void);
-void hal_enable_can_transmit(void);
+/* The MCU's 96-bit unique ID, zero-padded to DroneCAN's 16 bytes */
+void hal_get_unique_id(uint8_t out[16]);
 float hal_get_temperature_degc(void);
 bool hal_get_fault(void);
 uint32_t hal_get_fault_detail(void);
@@ -90,6 +69,8 @@ void hal_flash_protect(bool readonly);
 void hal_flash_erase(uint8_t *addr, size_t len);
 void hal_flash_write(uint8_t *addr, size_t len, const uint8_t *data);
 void hal_restart(void);
+/* Switch the bridge off and wait for the watchdog (fault handlers, failed checks) */
+extern "C" void __attribute__((noreturn)) hal_fault_stop(void);
 /* Start the independent watchdog (about 0.5 s); kick it from the main loop */
 void hal_watchdog_start(void);
 void hal_watchdog_kick(void);

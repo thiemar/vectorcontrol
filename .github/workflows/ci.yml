@@ -24,11 +24,13 @@ jobs:
         board: [s2740vc_1_0, jcesc_1_0, miniquad_1_0, px4esc_1_6]
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true   # third_party/mubl, the bootloader
       - name: Install Arm GNU toolchain
         run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib
       - name: Configure
         run: cmake --preset ${{ matrix.board }}
-      - name: Build (with the float-only and fault-vector checks)
+      - name: Build the application and the bootloader (with the float-only and fault-vector checks)
         run: cmake --build --preset ${{ matrix.board }} -j4
       - uses: actions/upload-artifact@v4
         with:
@@ -36,3 +38,5 @@ jobs:
           path: |
             build/${{ matrix.board }}/*.elf
             build/${{ matrix.board }}/*.bin
+            build/${{ matrix.board }}/*.hex
+            build/${{ matrix.board }}/*.apj
