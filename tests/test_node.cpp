@@ -1,6 +1,6 @@
 // The ESC's DroneCAN node (node.cpp) on a simulated bus, against a second sfwa-dronecan node
 // playing the flight controller and the configuration tool: commands, parameters, restarts,
-// firmware update hand-over, enumeration, status messages and dynamic node ID allocation.
+// firmware update hand-over, enumeration, status messages, and the node ID check.
 #include <cstring>
 #include <vector>
 
@@ -42,7 +42,6 @@ struct Received {
     thiemar_equipment_esc_Status ext_status_msg{};
     int indication = 0;
     uavcan_protocol_enumeration_Indication indication_msg{};
-    int allocation_requests = 0;
 };
 
 template <typename T>
@@ -74,7 +73,7 @@ public:
         std::memcpy(identity.unique_id, kUniqueId, sizeof(kUniqueId));
 
         esc_ = new EscNode();
-        CHECK(esc_->init(*configuration_, identity, esc_node_id, 1234u, now_us));
+        CHECK(esc_->init(*configuration_, identity, esc_node_id, now_us));
 
         std::memset(&state, 0, sizeof(state));
         state.state = CONTROL_OFF;
@@ -111,9 +110,6 @@ public:
             {DC_TRANSFER_MESSAGE, UAVCAN_PROTOCOL_ENUMERATION_INDICATION_ID,
              UAVCAN_PROTOCOL_ENUMERATION_INDICATION_CRC_SEED,
              UAVCAN_PROTOCOL_ENUMERATION_INDICATION_MAX_SIZE, 1, on_indication, this},
-            {DC_TRANSFER_MESSAGE, UAVCAN_PROTOCOL_DYNAMIC_NODE_ID_ALLOCATION_ID,
-             UAVCAN_PROTOCOL_DYNAMIC_NODE_ID_ALLOCATION_CRC_SEED,
-             UAVCAN_PROTOCOL_DYNAMIC_NODE_ID_ALLOCATION_MAX_SIZE, 1, on_allocation, this},
         };
         std::memcpy(peer_subscriptions_, subscriptions, sizeof(subscriptions));
         dc_node_config_t config{};
@@ -316,17 +312,11 @@ private:
                dc_decode_uavcan_protocol_enumeration_Indication>(t, of(u).indication,
                                                                  of(u).indication_msg);
     }
-    static void on_allocation(dc_node_t*, const dc_transfer_t* t, void* u)
-    {
-        if (t->source == 0) {
-            of(u).allocation_requests++;
-        }
-    }
 
     Configuration* configuration_;
     EscNode* esc_;
     dc_node_t peer_;
-    dc_subscription_t peer_subscriptions_[11];
+    dc_subscription_t peer_subscriptions_[10];
     std::vector<uint8_t> peer_arena_;
 };
 
@@ -769,37 +759,23 @@ void extended_status_data_type_id_is_a_parameter()
     CHECK(bus.rx.ext_status_dtid == 20100);
 }
 
-void anonymous_node_allocates_and_ignores_commands_until_then()
+void refuses_a_node_id_outside_1_to_127()
 {
-    Bus bus(0);
-    CHECK(bus.esc().node_id() == 0);
-
-    // No ID: commands ignored, no status, allocation requests sent
-    bus.raw_command({500});
-    int16_t raw = 0;
-    CHECK(!bus.esc().take_throttle(raw));
-    for (int i = 0; i < 2000; i++) bus.step();
-    CHECK(bus.rx.node_status == 0);
-    CHECK(bus.rx.esc_status == 0);
-    CHECK(bus.rx.allocation_requests >= 2);
-
-    // The allocator's answer with the whole unique ID: allocated
-    uavcan_protocol_dynamic_node_id_Allocation a{};
-    a.node_id = 55;
-    a.unique_id.len = 16;
-    std::memcpy(a.unique_id.data, kUniqueId, 16);
-    bus.publish(UAVCAN_PROTOCOL_DYNAMIC_NODE_ID_ALLOCATION_ID,
-                UAVCAN_PROTOCOL_DYNAMIC_NODE_ID_ALLOCATION_CRC_SEED, a,
-                dc_encode_uavcan_protocol_dynamic_node_id_Allocation,
-                UAVCAN_PROTOCOL_DYNAMIC_NODE_ID_ALLOCATION_MAX_SIZE);
-    CHECK(bus.esc().node_id() == 55);
-    bus.step();
-    CHECK(bus.rx.node_status >= 1);
-    CHECK(bus.rx.node_status_source == 55);
-
-    bus.raw_command({500});
-    CHECK(bus.esc().take_throttle(raw));
-    CHECK(raw == 500);
+    // The node ID comes only from the bootloader: no allocation, no anonymous node
+    erase_param_storage();
+    Configuration configuration;
+    node_identity_t identity{};
+    identity.name = "com.thiemar.s2740vc-v1";
+    std::memcpy(identity.unique_id, kUniqueId, sizeof(kUniqueId));
+    for (unsigned id : {0u, 128u, 255u}) {
+        EscNode node;
+        CHECK(!node.init(configuration, identity, uint8_t(id), 0u));
+    }
+    for (unsigned id : {1u, 127u}) {
+        EscNode node;
+        CHECK(node.init(configuration, identity, uint8_t(id), 0u));
+        CHECK(node.node_id() == id);
+    }
 }
 
 }  // namespace
@@ -816,5 +792,5 @@ TEST_MAIN({
     enumeration();
     esc_status_messages();
     extended_status_data_type_id_is_a_parameter();
-    anonymous_node_allocates_and_ignores_commands_until_then();
+    refuses_a_node_id_outside_1_to_127();
 })

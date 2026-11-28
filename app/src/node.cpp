@@ -66,8 +66,11 @@ static void node_set_string_(uint8_t* data, uint8_t& length, size_t capacity,
 
 bool EscNode::init(Configuration& configuration,
                    const struct node_identity_t& identity, uint8_t node_id,
-                   uint32_t random_seed, uint64_t now_us) {
+                   uint64_t now_us) {
     configuration_ = &configuration;
+    if (node_id == 0u || node_id > 127u) {
+        return false;
+    }
 
     std::memset(&esc_, 0, sizeof(esc_));
     esc_.state = CONTROL_OFF;
@@ -83,15 +86,6 @@ bool EscNode::init(Configuration& configuration,
     std::memset(&param_write_transfer_, 0, sizeof(param_write_transfer_));
     update_server_ = 0u;
     update_path_[0] = '\0';
-
-    /* xorshift32 needs a nonzero state; mix in the unique ID */
-    random_state_ = random_seed;
-    for (size_t i = 0; i < sizeof(identity.unique_id); i++) {
-        random_state_ = random_state_ * 31u + identity.unique_id[i];
-    }
-    if (random_state_ == 0u) {
-        random_state_ = 0x6D756231u;
-    }
 
     std::memset(&services_, 0, sizeof(services_));
     struct uavcan_protocol_GetNodeInfoResponse& info = services_.info;
@@ -112,8 +106,6 @@ bool EscNode::init(Configuration& configuration,
                      identity.name);
     /* Within the 1 s the message allows, with margin */
     services_.status_period_ms = 900u;
-    services_.random = random_;
-    services_.random_user = this;
 
     const dc_subscription_t subscriptions[] = {
         DC_SERVICES_SUBSCRIPTIONS(&services_),
@@ -154,10 +146,10 @@ bool EscNode::init(Configuration& configuration,
     config.subscriptions = subscriptions_;
     config.subscription_count =
         (uint16_t)(sizeof(subscriptions_) / sizeof(subscriptions_[0]));
-    config.node_id = node_id <= 127u ? node_id : 0u;
+    config.node_id = node_id;
     config.interfaces = 1u;
     config.tx_capacity = NODE_TX_CAPACITY;
-    /* NodeStatus, both ESC statuses, Indication, Allocation, and spares */
+    /* NodeStatus, both ESC statuses, Indication, and spares */
     config.tid_slots = 8u;
 
     if (dc_node_arena_size(&config) > sizeof(arena_) ||
@@ -166,17 +158,6 @@ bool EscNode::init(Configuration& configuration,
     }
     dc_services_init(&services_, &node_, now_us);
     return true;
-}
-
-
-uint32_t EscNode::random_(void* user) {
-    EscNode* self = static_cast<EscNode*>(user);
-    uint32_t x = self->random_state_;
-    x ^= x << 13u;
-    x ^= x >> 17u;
-    x ^= x << 5u;
-    self->random_state_ = x;
-    return x;
 }
 
 
@@ -271,10 +252,8 @@ void EscNode::update(const struct esc_state_t& esc, uint64_t now_us) {
         dc_services_tick(&services_, now_us);
     }
 
-    if (node_.node_id != 0u) {
-        publish_extended_status_(now_us);
-        publish_status_(now_us);
-    }
+    publish_extended_status_(now_us);
+    publish_status_(now_us);
     update_enumeration_(now_us);
 }
 
@@ -374,8 +353,7 @@ void EscNode::update_enumeration_(uint64_t now_us) {
         return;
     }
 
-    if (node_.node_id != 0u &&
-            std::fabs(esc_.enumeration_velocity_rad_per_s) >
+    if (std::fabs(esc_.enumeration_velocity_rad_per_s) >
                 NODE_ENUMERATION_VELOCITY_THRESHOLD_RAD_PER_S) {
         /* Turned backwards: that is the direction the user wants forward */
         if (esc_.enumeration_velocity_rad_per_s < 0.0f) {
@@ -410,15 +388,13 @@ void EscNode::update_enumeration_(uint64_t now_us) {
 }
 
 
-void EscNode::on_raw_command_(dc_node_t* node, const dc_transfer_t* t,
+void EscNode::on_raw_command_(dc_node_t*, const dc_transfer_t* t,
                               void* user) {
     EscNode* self = static_cast<EscNode*>(user);
     struct uavcan_equipment_esc_RawCommand cmd;
 
-    /* An ESC the bus cannot see (no node ID yet) does not run */
-    if (node->node_id == 0u ||
-            dc_decode_uavcan_equipment_esc_RawCommand(t->payload, t->length,
-                                                      &cmd, NODE_TAO) < 0) {
+    if (dc_decode_uavcan_equipment_esc_RawCommand(t->payload, t->length,
+                                                  &cmd, NODE_TAO) < 0) {
         return;
     }
 
@@ -431,13 +407,12 @@ void EscNode::on_raw_command_(dc_node_t* node, const dc_transfer_t* t,
 }
 
 
-void EscNode::on_beep_command_(dc_node_t* node, const dc_transfer_t* t,
+void EscNode::on_beep_command_(dc_node_t*, const dc_transfer_t* t,
                                void* user) {
     EscNode* self = static_cast<EscNode*>(user);
     struct uavcan_equipment_indication_BeepCommand cmd;
 
-    if (node->node_id == 0u ||
-            dc_decode_uavcan_equipment_indication_BeepCommand(
+    if (dc_decode_uavcan_equipment_indication_BeepCommand(
                 t->payload, t->length, &cmd, NODE_TAO) < 0 ||
             !node_is_finite_(cmd.frequency) || !node_is_finite_(cmd.duration)) {
         return;

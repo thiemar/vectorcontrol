@@ -44,9 +44,9 @@ and control parameters at the next arm, see configuration.h); SAVE and ERASE
 are answered once the supervisor has written the flash, and refused, like
 restarts, updates and enumeration, while the motor is armed. Published: NodeStatus, esc.Status and
 thiemar.equipment.esc.Status (intervals and data type ID from the
-parameters), enumeration.Indication. A node that starts without a node ID
-(the bootloader found no allocator) requests one by dynamic allocation, and
-ignores throttle and beep commands until it has one.
+parameters), enumeration.Indication. The node ID comes from the bootloader,
+which allocates one before it starts the application (µBL's
+MUBL_DC_WAIT_ALLOC); the node does no allocation of its own.
 */
 
 /* Speed above which an enumerating ESC reports that it was turned by hand */
@@ -82,12 +82,12 @@ enum node_restart_t {
 class EscNode {
 public:
     /*
-    Starts the node with `node_id` (0: allocate one). Returns false if the
-    transport does not fit NODE_ARENA_SIZE.
+    Starts the node with `node_id`, 1 to 127. Returns false for any other
+    node ID, or if the transport does not fit NODE_ARENA_SIZE.
     */
     bool init(Configuration& configuration,
               const struct node_identity_t& identity, uint8_t node_id,
-              uint32_t random_seed, uint64_t now_us);
+              uint64_t now_us);
 
     /* A received CAN frame (extended ID, 0-8 data bytes) */
     void receive(uint32_t can_id, const uint8_t* data, size_t length,
@@ -100,7 +100,7 @@ public:
 
     /*
     Call every main loop iteration with the current ESC state: publishes the
-    status messages, runs the allocation and enumeration timers.
+    status messages, runs the enumeration timer.
     */
     void update(const struct esc_state_t& esc, uint64_t now_us);
 
@@ -143,7 +143,6 @@ private:
                                  void* user);
     static void on_enumeration_begin_(dc_node_t* node, const dc_transfer_t* t,
                                       void* user);
-    static uint32_t random_(void* user);
 
     bool stopped_(void) const { return !esc_.armed; }
     uint8_t esc_index_(void);
@@ -155,9 +154,8 @@ private:
 
     dc_node_t node_;
     dc_services_t services_;
-    dc_subscription_t subscriptions_[9];
+    dc_subscription_t subscriptions_[8];
     alignas(8) uint8_t arena_[NODE_ARENA_SIZE];
-    uint32_t random_state_;
     uint64_t now_us_;
     uint64_t last_tick_us_;
 

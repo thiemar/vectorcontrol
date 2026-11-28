@@ -37,7 +37,7 @@ descriptor that the build stamps with tools/mubl_image.py.
 
 struct boot_info_t {
     uint32_t can_bitrate;   /* detected by the bootloader, else the default */
-    uint8_t can_node_id;    /* allocated by the bootloader, else 0 (allocate one) */
+    uint8_t can_node_id;    /* from the bootloader (handed off or allocated), else 0 */
     bool handoff_valid;     /* the bootloader's handoff block was valid */
 };
 

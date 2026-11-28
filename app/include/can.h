@@ -93,4 +93,3 @@ void can_set_filter(
     uint32_t id,
     uint32_t mask
 );
-void can_clear_filter(uint8_t bank);

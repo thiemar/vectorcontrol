@@ -16,7 +16,7 @@ dsdl=${2:-$dc/conformance/build/upstream/DSDL}
 # decodes requests and encodes responses), and the host tests use the rest to play the other
 # nodes on the bus.
 PYTHONPATH="$dc/python" python3 -m sfwa_dronecan generate -o "$here/app/dronecan" \
-    --frame classic --no-reflective --services node,allocation \
+    --frame classic --no-reflective --services node \
     -t uavcan.equipment.esc.RawCommand=both \
     -t uavcan.equipment.indication.BeepCommand=both \
     -t uavcan.equipment.esc.Status=both \

@@ -104,11 +104,12 @@ control core against a permanent-magnet motor model with the drive's sample and 
 - **Units.** Firmware voltages are line-to-line amplitudes: an alpha-beta voltage of `v` gives
   a phase voltage amplitude of `v / sqrt(3)` (see `tests/test_svm.cpp`). The identified R, L
   and phi are in the same units.
-- **Node ID and bit rate.** µBL waits 1 s for a host before it starts the application; on a
-  bus with traffic it detects the bit rate in that time and requests a node ID by dynamic
-  allocation, and it hands both to the application. If it detected no bit rate, the
-  application uses 1 Mbit/s; if it got no node ID, the application requests one by dynamic
-  allocation itself, and ignores commands until it has one.
+- **Node ID and bit rate.** Only µBL allocates the node ID. It detects the bit rate from the
+  bus traffic, requests a node ID by dynamic allocation, and starts the application 1 s after
+  it has one (`MUBL_DC_WAIT_ALLOC` in each board's `mubl/board.h`), handing both over. On a
+  silent bus, or with no allocator, the ESC stays in the bootloader. The application does no
+  allocation: started without a node ID (after an update over another link, or with no
+  handoff), it resets into the bootloader before it touches the bridge.
 - **Boot confirmation.** The application confirms a boot after running for 1 s. µBL stays in
   the bootloader after three boots that were not confirmed, so a crash loop can be recovered
   over the bus.

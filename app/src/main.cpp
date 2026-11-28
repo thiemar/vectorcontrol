@@ -58,9 +58,8 @@ static EscNode g_node;
 
 /*
 bxCAN filter banks: the messages the node subscribes to go to FIFO 0, and
-service requests addressed to the node to FIFO 1 (none while it has no node
-ID). The node checks everything again; the filters only keep other traffic
-off the CPU.
+service requests addressed to the node to FIFO 1. The node checks everything
+again; the filters only keep other traffic off the CPU.
 */
 #define MAIN_MESSAGE_MASK 0x00FFFF80u   /* data type ID, service flag */
 #define MAIN_SERVICE_MASK 0x0000FF80u   /* request flag, destination, service flag */
@@ -71,15 +70,8 @@ static void main_set_filters_(uint8_t node_id) {
     can_set_filter(0u, 1u,
                    uint32_t(UAVCAN_EQUIPMENT_INDICATION_BEEPCOMMAND_ID) << 8u,
                    MAIN_MESSAGE_MASK);
-    can_set_filter(0u, 2u,
-                   uint32_t(UAVCAN_PROTOCOL_DYNAMIC_NODE_ID_ALLOCATION_ID) << 8u,
-                   MAIN_MESSAGE_MASK);
-    if (node_id != 0u) {
-        can_set_filter(1u, 3u, 0x8000u | (uint32_t(node_id) << 8u) | 0x80u,
-                       MAIN_SERVICE_MASK);
-    } else {
-        can_clear_filter(3u);
-    }
+    can_set_filter(1u, 2u, 0x8000u | (uint32_t(node_id) << 8u) | 0x80u,
+                   MAIN_SERVICE_MASK);
 }
 
 
@@ -104,6 +96,18 @@ static uint64_t main_time_us_(void) {
 int main(void) {
     /* First, before anything can overwrite it: what the bootloader found */
     boot_read_handoff(g_boot);
+
+    /*
+    The node ID comes only from the bootloader, which allocates one before
+    it starts the application (MUBL_DC_WAIT_ALLOC). Started without one (no
+    handoff, or after an update over another link): back to the bootloader,
+    with the bridge still off. A bootloader that keeps starting the
+    application without one stops after MUBL_MAX_BOOT_ATTEMPTS, as the boot
+    is never confirmed.
+    */
+    if (g_boot.can_node_id == 0u) {
+        hal_restart();
+    }
 
     hal_init(g_boot.can_bitrate);
 
@@ -133,20 +137,13 @@ int main(void) {
     identity.image_crc = boot_image_crc();
     hal_unique_id(identity.unique_id);
 
-    /* A seed for allocation's random delays: this chip, this start */
-    uint32_t seed = hal_cycles();
-    for (size_t i = 0; i < 16u; i++) {
-        seed = (seed ^ identity.unique_id[i]) * 16777619u;
-    }
-
     uint64_t now_us = main_time_us_();
-    if (!g_node.init(configuration, identity, g_boot.can_node_id, seed,
-                     now_us)) {
-        /* The arena is sized for the subscriptions: this is a build error */
+    if (!g_node.init(configuration, identity, g_boot.can_node_id, now_us)) {
+        /* The node ID is checked above, and the arena is sized for the
+           subscriptions: this is a build error */
         hal_fault_stop();
     }
-    uint8_t filter_node_id = g_node.node_id();
-    main_set_filters_(filter_node_id);
+    main_set_filters_(g_node.node_id());
 
     struct supervisor_input_t in = {};
     in.temperature_degc = drive_temperature_degc();
@@ -201,12 +198,6 @@ int main(void) {
         }
 
         g_node.update(g_supervisor.esc_state(), now_us);
-
-        /* The service filter follows the node ID once allocation gives one */
-        if (g_node.node_id() != filter_node_id) {
-            filter_node_id = g_node.node_id();
-            main_set_filters_(filter_node_id);
-        }
 
         /*
         Frames to send, in queue order: the mailboxes are sent in the order

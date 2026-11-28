@@ -28,6 +28,11 @@
 #define MUBL_LINK_PRIORITY MUBL_LINK_DRONECAN
 /* Stay in the bootloader after three boots the application did not confirm (crash loops). */
 #define MUBL_MAX_BOOT_ATTEMPTS 3
+/*
+ * The application takes its node ID only from the handoff and allocates none itself: start it
+ * only once DroneCAN has a node ID (allocated here, unless handed off).
+ */
+#define MUBL_DC_WAIT_ALLOC 1
 
 #define MUBL_CAN_RX_PIN MUBL_PIN('A', 11, 9)
 #define MUBL_CAN_TX_PIN MUBL_PIN('A', 12, 9)

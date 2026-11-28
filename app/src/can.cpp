@@ -318,9 +318,3 @@ void can_set_filter(
     putreg32(getreg32(STM32_CAN1_FMR) & ~CAN_FMR_FINIT, STM32_CAN1_FMR);
 }
 
-
-void can_clear_filter(uint8_t bank) {
-    putreg32(getreg32(STM32_CAN1_FMR) | CAN_FMR_FINIT, STM32_CAN1_FMR);
-    putreg32(getreg32(STM32_CAN1_FA1R) & ~(1u << bank), STM32_CAN1_FA1R);
-    putreg32(getreg32(STM32_CAN1_FMR) & ~CAN_FMR_FINIT, STM32_CAN1_FMR);
-}
