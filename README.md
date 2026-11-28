@@ -134,7 +134,8 @@ control core against a permanent-magnet motor model with the drive's sample and 
   other unhandled exception clears TIM1 MOE, drops EN_GATE where the board has it, and waits
   for the independent watchdog (about 0.5 s), which the main loop kicks.
 - **Derating.** Braking current derates from the lower of the resting bus voltage (taken
-  while disarmed) and the board's `BOARD_VBUS_REGEN_MAX_V`, reaching zero 10 % higher. The
+  while disarmed) and the board's `BOARD_VBUS_REGEN_MAX_V`, reaching zero 10 % higher, applied
+  by the core at every control step. The
   current limits derate with the MCU temperature between `BOARD_TEMP_DERATE_START_DEGC` and
   `BOARD_TEMP_DERATE_END_DEGC`.
 

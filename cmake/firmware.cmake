@@ -153,9 +153,14 @@ add_executable(app
     app/src/can.cpp
     app/src/hal.cpp
     app/src/main.cpp
+    app/src/memory.c
 )
 set_source_files_properties(app/chip/${VC_CHIP}/drive.cpp PROPERTIES COMPILE_OPTIONS
                             "${VC_FAST_OPT}")
+# memcpy and memset in place of newlib-nano's byte loops, which must not become calls to
+# themselves
+set_source_files_properties(app/src/memory.c PROPERTIES COMPILE_OPTIONS
+                            "-O2;-fno-tree-loop-distribute-patterns")
 # boot.cpp reads the µBL board file and µBL's application interface.
 set_source_files_properties(app/src/boot.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${VC_MUBL_DIR}/src;${VC_MUBL_DIR}/app")

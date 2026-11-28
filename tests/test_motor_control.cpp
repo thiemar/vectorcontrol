@@ -168,11 +168,13 @@ void braking_reaches_its_limit()
         CHECK(lowest > -40.0 * double(frac) - 1e-3);
     }
 
-    // Derating: the regenerative braking scale limits it further
+    // Derating: the core derates braking from the bus voltage the supervisor gives it; a bus
+    // 5 % over the regen start allows half
     Rig r;
     r.arm(1.0f);
     r.run(0.3);
-    r.c.braking_scale = 0.5f;
+    r.c.regen_start_v = r.d.vbus_v / 1.05f;
+    r.c.regen_slope_per_v = protection_regen_slope_per_v(r.c.regen_start_v);
     r.arm(0.05f);
     double lowest = 0.0;
     for (int k = 0; k < int(0.1 / 32e-6); k++) {
@@ -571,6 +573,61 @@ void beeps_while_running()
     check_running_forward(r, 2000.0);
 }
 
+// The telemetry the main loop reads (review: the main loop must never wait on the interrupt):
+// one every 10 ms, a word per step, averages over the period, and a state change out within
+// CONTROL_TELEMETRY_WORDS steps
+void telemetry_is_published_every_period_with_averages()
+{
+    Rig r;
+    r.arm(0.5f);
+    CHECK(r.run_until(CONTROL_RUN, 0.5));
+    r.run(0.5);
+    CHECK(r.tel().locked);
+
+    control_telemetry_t t{};
+    uint32_t seq = r.d.core.telemetry_sequence(), publishes = 0;
+    double iq_sum = 0.0;
+    int iq_n = 0;
+    const int steps = int(0.2 / 32e-6);
+    for (int k = 0; k < steps; k++) {
+        r.step();
+        iq_sum += double(r.d.core.snapshot().i_dq_a[1]);
+        iq_n++;
+        if (r.d.core.telemetry_sequence() != seq) {
+            seq = r.d.core.telemetry_sequence();
+            publishes++;
+            CHECK(r.d.core.read_telemetry(t));
+        }
+    }
+    CHECK(publishes >= 19u && publishes <= 21u);
+    CHECK(t.state == CONTROL_RUN && t.armed && t.bridge_on && t.locked);
+    CHECK(t.command_serial == r.c.serial);
+    CHECK(t.params_revision == 1u);
+    // The averages follow the instantaneous values over the period
+    CHECK_NEAR(t.i_dq_a[1], iq_sum / iq_n, 0.1 * std::fabs(iq_sum / iq_n) + 0.2);
+    CHECK_NEAR(t.vbus_v, r.d.vbus_v, 0.01);
+    CHECK_NEAR(t.omega_rad_per_s, r.tel().omega_rad_per_s, 0.05 * std::fabs(double(t.omega_rad_per_s)));
+    CHECK(t.power_w > 0.0f);
+
+    // A state change restarts the period: out within the words' count of steps
+    r.c.serial = 77u;
+    r.disarm();
+    int n = 0;
+    while (r.tel().state == CONTROL_RUN && n++ < 100) {
+        r.step();
+    }
+    CHECK(r.tel().state == CONTROL_STOP);
+    for (n = 0; n <= int(CONTROL_TELEMETRY_WORDS); n++) {
+        r.step();
+        if (r.d.core.read_telemetry(t) && t.state == CONTROL_STOP) {
+            break;
+        }
+    }
+    CHECK(t.state == CONTROL_STOP);
+    CHECK(t.command_serial == 77u);
+    CHECK(n <= int(CONTROL_TELEMETRY_WORDS));
+}
+
 void dead_time_with_compensation()
 {
     // 200 ns per phase at 62.5 kHz: 0.2 V per phase at 16 V
@@ -607,4 +664,5 @@ TEST_MAIN({
     beeps_with_the_rotor_at_rest();
     beeps_while_running();
     dead_time_with_compensation();
+    telemetry_is_published_every_period_with_averages();
 })

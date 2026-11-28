@@ -33,13 +33,14 @@ SOFTWARE.
 The motor control core: portable, run once per control period from the
 drive layer's interrupt (drive.h), with no hardware access. It owns the
 control state machine; the main loop (the supervisor, main.cpp) talks to it
-only through three seqlocks:
+only through these (seqlock.h), none of which waits:
 
     supervisor --control_params_t--> core   motor and control parameters,
                                             taken when the motor is armed
     supervisor --control_command_t-> core   throttle, arm, beep, derating,
                                             gate driver faults (every step)
-    core --control_telemetry_t--> supervisor   state, estimates, faults
+    core --control_telemetry_t--> supervisor   state, estimates, faults, every
+                                               10 ms, a word per step
 
 Units. Voltages are line-to-line amplitude: |v| = Vbus is the edge of linear
 space-vector modulation (svm.h). Currents are phase amplitude
@@ -126,49 +127,70 @@ struct control_params_t {
 
 /* From the supervisor, read every step */
 struct control_command_t {
+    uint32_t serial;         /* the supervisor's count of commands: telemetry
+                                echoes the last one the core took */
     float throttle;          /* -1 .. 1: fraction of min(max_voltage_v, Vbus) */
     bool run;                /* armed: a non-zero throttle, not timed out */
     bool track;              /* follow the rotor while disarmed (enumeration) */
+    bool park;               /* disarmed: bridge off even where the board cannot
+                                coast (TRACK at rest goes to OFF), for a flash
+                                write */
     uint32_t beep_count;     /* a change starts a beep */
     float beep_frequency_hz;
     float beep_duration_s;
     float current_scale;     /* derating: motor and braking current limits */
-    float braking_scale;     /* derating: braking current limit only */
+    float regen_start_v;     /* braking derates from here, to zero 10 % above
+                                (the core applies it each step: protection.h) */
+    float regen_slope_per_v; /* 10 / regen_start_v, 0 to brake without limit */
     uint32_t external_fault; /* gate driver fault from the supervisor, 0 if none */
-    bool park;               /* disarmed: bridge off even where the board cannot
-                                coast (TRACK at rest goes to OFF), for a flash
-                                write */
 };
 
 
-/* To the supervisor, written every step */
+/*
+To the supervisor, every CONTROL_TELEMETRY_S, put a word per step
+(WordPublisher) so that it costs every step the same. The averages are over
+the last period; the other fields are as they were at the step that put
+them, and a field is never older than one listed before it, so the state is
+never older than the command it was seen with, and identification results
+never older than their count. Whole words only, in this order (the core's
+telemetry_word_ follows it).
+*/
 struct control_telemetry_t {
+    uint32_t command_serial;      /* serial of the last command the core took */
+    uint32_t identify_count;      /* successful identifications since start */
+    float identified_rs_r;
+    float identified_ls_h;
+    uint32_t params_revision;     /* revision of the parameters in use */
+    uint32_t phi_locked_steps;    /* steps run locked since the last arm */
     uint32_t steps;               /* control steps since start */
+    uint32_t fault;               /* latched fault code, 0 if none */
+    /* One word: */
     enum control_state_t state;
     bool armed;                   /* running, or on the way (probe, identify) */
     bool bridge_on;
     bool locked;                  /* the observer is tracking (not forced) */
+    /* One word: */
     bool stationary;              /* the rotor is at rest, as far as is known */
     int8_t direction;             /* commanded rotation (motor frame), 0 if none */
     bool reverse;                 /* the direction parameter in use: the
                                      throttle's frame is the motor's mirrored */
-    uint32_t fault;               /* latched fault code, 0 if none */
-    float omega_rad_per_s;        /* electrical, in the motor's frame (the
-                                     stationary frame of the phases) */
+    uint8_t reserved;
     float angle_rad;              /* electrical, in the motor's frame */
+    float phi_v_s_per_rad;
+    float omega_rad_per_s;        /* electrical, in the motor's frame (the
+                                     stationary frame of the phases); the
+                                     observer's, smooth already */
+    float i_ref_a;
+    float vbus_v;                 /* the drive's, lightly filtered */
+    /* Averages over the period: */
     float i_dq_a[2];
     float v_dq_v[2];
-    float i_ref_a;
-    float vbus_v;
-    float phi_v_s_per_rad;
     float power_w;                /* real power into the motor; negative regenerates */
-    uint32_t params_revision;     /* revision of the parameters in use */
-    uint32_t phi_locked_steps;    /* steps run locked since the last arm */
-    uint32_t identify_count;      /* successful identifications since start */
-    float identified_rs_r;
-    float identified_ls_h;
 };
 
+/* The telemetry period, and how many words it is */
+#define CONTROL_TELEMETRY_S 0.01f
+#define CONTROL_TELEMETRY_WORDS 20u
 
 /* Constants derived from the parameters at each arm, and after identification */
 struct control_config_t {
@@ -239,9 +261,23 @@ public:
     void set_command(const struct control_command_t& command) {
         command_.write(command);
     }
-    struct control_telemetry_t telemetry(void) const {
-        return telemetry_.read();
+    /*
+    The last telemetry published; false, with `out` part written, if a
+    publish came part way through the copy (read again). Never waits.
+    */
+    bool read_telemetry(struct control_telemetry_t& out) const {
+        return telemetry_.try_read(out);
     }
+    /* Changes with every telemetry published */
+    uint32_t telemetry_sequence(void) const { return telemetry_.sequence(); }
+
+    /*
+    The telemetry's fields as they are now, all at once, with the filtered
+    current and voltage in place of the averages: for the host tests, which
+    check the core step by step. Not for the main loop, which would race
+    the interrupt.
+    */
+    struct control_telemetry_t snapshot(void) const;
 
     /*
     The constants for a set of parameters and R, L: what the core uses after
@@ -289,7 +325,12 @@ private:
     bool slow_(void) const;
     void audio_update_(void);
     float audio_step_(void);
-    void write_telemetry_(float vbus);
+    bool armed_(void) const;
+    bool bridge_on_(void) const;
+    void telemetry_step_(bool observed);
+    uint32_t telemetry_word_(uint32_t k);
+    uint32_t state_word_(void) const;
+    uint32_t flags_word_(void) const;
 
     struct control_limits_t limits_;
     struct control_config_t config_;
@@ -299,8 +340,9 @@ private:
 
     Seqlock<struct params_message_t> params_in_;
     Seqlock<struct control_command_t> command_;
-    Seqlock<struct control_telemetry_t> telemetry_;
+    WordPublisher<struct control_telemetry_t> telemetry_;
     struct control_command_t cmd_;
+    float braking_scale_;        /* this step's braking derating, from vbus */
 
     RotorObserver observer_;
     CurrentController current_;
@@ -351,4 +393,22 @@ private:
     uint32_t phi_locked_steps_;
     uint32_t identify_count_;
     float identified_rs_r_, identified_ls_h_;
+
+    /*
+    Telemetry: sums over the period into one bank while the words of the
+    last period are put from the other; the period restarts when the state
+    or the fault changes, so the supervisor sees that within
+    CONTROL_TELEMETRY_WORDS steps.
+    */
+    struct telemetry_sums_t {
+        float i_d, i_q, v_d, v_q, power;
+        uint32_t count;
+    };
+    struct telemetry_sums_t sums_[2];
+    uint32_t sums_bank_;         /* the bank summing now */
+    uint32_t tel_step_;          /* steps into the period */
+    uint32_t tel_period_;        /* steps in a period */
+    float tel_inv_count_;        /* 1 / the last period's count */
+    enum control_state_t tel_state_;
+    uint32_t tel_fault_;
 };

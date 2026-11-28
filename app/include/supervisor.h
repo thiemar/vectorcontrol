@@ -37,9 +37,14 @@ the board measured, and carries out what it asks for.
 
 - Throttle: esc.RawCommand to the core's run and throttle (command.h), with
   the zero stop and the 500 ms timeout.
-- Derating: the motor current limit for temperature, the braking current
-  for the bus voltage (protection.h). Regenerative braking derates from the
-  resting bus voltage, taken while disarmed.
+- Derating: the motor current limit for temperature (protection.h), and
+  the bus voltage braking derates from (the resting bus voltage, taken while
+  disarmed); the core derates braking from it every step.
+- Telemetry: the core publishes it every 10 ms (motor_control.h); the
+  supervisor copies it when it changes, never waits for it, and keeps the
+  last good copy. No new telemetry for SUPERVISOR_TELEMETRY_TIMEOUT_MS means
+  the control interrupt has stopped: main.cpp stops the bridge and lets the
+  watchdog reset the MCU.
 - Parameters: when the configuration changes, the core gets the new motor
   and control parameters with their revision; it takes them at the next arm
   (motor_control.h), so a running motor keeps the ones it started with.
@@ -99,6 +104,7 @@ struct supervisor_output_t {
     bool write_params;           /* then write them: the bridge is off now */
     enum supervisor_reply_t flash_reply;  /* answer for the node's request */
     bool clear_gate_faults;      /* ask the gate driver to clear its latch */
+    bool control_stalled;        /* no telemetry from the control interrupt */
 };
 
 
@@ -130,6 +136,8 @@ struct esc_state_t {
 #define SUPERVISOR_PARK_TIMEOUT_MS 200u
 /* Gate driver fault clear attempts, at most this often */
 #define SUPERVISOR_GATE_CLEAR_MS 100u
+/* Telemetry older than this: the control interrupt has stopped */
+#define SUPERVISOR_TELEMETRY_TIMEOUT_MS 50u
 
 
 class Supervisor {
@@ -147,6 +155,7 @@ public:
     const struct control_command_t& command(void) const { return cmd_; }
 
 private:
+    bool read_telemetry_(void);
     void update_params_(void);
     void take_measurements_(void);
     void update_esc_state_(const struct supervisor_input_t& in);
@@ -158,8 +167,12 @@ private:
 
     ThrottleCommand throttle_;
     struct control_command_t cmd_;
-    struct control_telemetry_t tel_;
+    struct control_telemetry_t tel_; /* the last good copy */
     struct esc_state_t esc_;
+    uint32_t tel_sequence_;          /* of the core's telemetry, when copied */
+    uint32_t tel_fresh_ms_;          /* when it last changed */
+    bool tel_timer_restart_;         /* start the telemetry timeout again at the
+                                        next update: start-up, a flash write */
 
     uint32_t params_revision_;       /* last given to the core */
     uint32_t identify_count_;        /* measurements taken from the core */
@@ -174,7 +187,7 @@ private:
     bool auto_save_;                 /* identification results to save */
     bool flash_waiting_;
     uint32_t flash_wait_start_ms_;
-    uint32_t park_steps_;            /* the core's step count when parking began */
+    uint32_t park_serial_;           /* the first command that asked to park */
 
     uint32_t gate_fault_;            /* latched */
     uint32_t gate_fault_ms_;

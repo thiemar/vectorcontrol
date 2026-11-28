@@ -1,7 +1,7 @@
-// The seqlocks between the control interrupt and the main loop (seqlock.h, review issue 17). A
-// timer signal stands in for the interrupt: on one thread, like the single core, it runs to
-// completion in the middle of whatever the "main loop" was doing, including part way through
-// a copy. No read may ever return a torn value.
+// The seqlock and the word publisher between the control interrupt and the main loop
+// (seqlock.h, review issue 17). A timer signal stands in for the interrupt: on one thread, like
+// the single core, it runs to completion in the middle of whatever the "main loop" was doing,
+// including part way through a copy. No read may ever return a torn value, and no read waits.
 #include <csignal>
 #include <cstdint>
 #include <cstring>
@@ -36,14 +36,16 @@ Block filled(uint32_t x)
     return b;
 }
 
-Seqlock<Block> g_to_isr;      // main loop writes, the "interrupt" try_reads
-Seqlock<Block> g_from_isr;    // the "interrupt" writes, the main loop reads
+Seqlock<Block> g_to_isr;             // main loop writes, the "interrupt" try_reads
+WordPublisher<Block> g_from_isr;     // the "interrupt" puts words, the main loop try_reads
 volatile uint32_t g_isr_count = 0;
 volatile uint32_t g_isr_torn = 0;      // try_read refused a copy part way through a write
 volatile uint32_t g_isr_bad = 0;       // try_read returned a torn copy (must stay 0)
 volatile uint32_t g_isr_last = 0;
-uint32_t g_isr_value = 0;
+uint32_t g_isr_value = 1;
+uint32_t g_isr_word = 0;
 
+// A few words per tick, published once all 64 are out, as the core does its telemetry
 void on_timer(int)
 {
     Block b;
@@ -55,7 +57,14 @@ void on_timer(int)
     } else {
         g_isr_torn = g_isr_torn + 1u;
     }
-    g_from_isr.write(filled(++g_isr_value));
+    for (uint32_t k = 0; k < 16u; k++) {
+        g_from_isr.put(g_isr_word, g_isr_value);
+        if (++g_isr_word == 64u) {
+            g_isr_word = 0;
+            g_from_isr.publish();
+            g_isr_value++;
+        }
+    }
     g_isr_count = g_isr_count + 1u;
 }
 
@@ -72,10 +81,17 @@ void no_torn_values_either_way()
     timer.it_value.tv_usec = 50;
     CHECK(setitimer(ITIMER_REAL, &timer, nullptr) == 0);
 
-    uint32_t main_bad = 0, x = 0, last_seen = 0;
+    uint32_t main_bad = 0, main_retries = 0, x = 0, last_seen = 0;
     while (g_isr_count < 4000u) {
         g_to_isr.write(filled(++x));
-        const Block b = g_from_isr.read();
+        if (g_from_isr.sequence() == 0u) {
+            continue;
+        }
+        Block b;
+        if (!g_from_isr.try_read(b)) {
+            main_retries++;
+            continue;
+        }
         if (!consistent(b) || b.v[0] < last_seen) {
             main_bad++;
         }
@@ -88,8 +104,10 @@ void no_torn_values_either_way()
 
     CHECK(main_bad == 0u);
     CHECK(g_isr_bad == 0u);
-    // The test only means something if the interrupt did land inside writes
+    // The test only means something if the interrupt did land inside the copies
     CHECK(g_isr_torn > 0u);
+    CHECK(main_retries > 0u);
+    CHECK(last_seen > 100u);
 }
 
 void sequence_changes_on_every_write()
@@ -106,7 +124,33 @@ void sequence_changes_on_every_write()
 
 }  // namespace
 
+void the_publisher_shows_only_whole_values()
+{
+    WordPublisher<Block> p;
+    Block b = filled(7);
+    CHECK(p.sequence() == 0u);
+    CHECK(p.try_read(b));
+    CHECK(consistent(b) && b.v[0] == 0u);     // nothing published yet: zeros
+    for (uint32_t k = 0; k < 63u; k++) {
+        p.put(k, 5u);
+    }
+    CHECK(p.try_read(b));
+    CHECK(b.v[0] == 0u);                       // part put: still the old value
+    p.put(63u, 5u);
+    p.publish();
+    CHECK(p.sequence() == 1u);
+    CHECK(p.try_read(b));
+    CHECK(consistent(b) && b.v[0] == 5u);
+    for (uint32_t k = 0; k < 64u; k++) {
+        p.put(k, 6u);
+    }
+    p.publish();
+    CHECK(p.try_read(b));
+    CHECK(consistent(b) && b.v[0] == 6u);
+}
+
 TEST_MAIN({
     sequence_changes_on_every_write();
+    the_publisher_shows_only_whole_values();
     no_torn_values_either_way();
 })

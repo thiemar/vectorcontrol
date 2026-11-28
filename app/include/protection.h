@@ -107,6 +107,22 @@ float protection_braking_scale(float vbus_v, float regen_start_v);
 
 
 /*
+The same, as the core applies it every step without a division: the
+supervisor gives it regen_start_v and protection_regen_slope_per_v of it
+(10 / regen_start_v, or the largest float if regen_start_v is not positive,
+so that braking is not allowed).
+*/
+float protection_regen_slope_per_v(float regen_start_v);
+
+static inline float protection_braking_scale_at(float vbus_v,
+                                                float regen_start_v,
+                                                float slope_per_v) {
+    const float x = 1.0f - slope_per_v * (vbus_v - regen_start_v);
+    return x >= 1.0f ? 1.0f : (x > 0.0f ? x : 0.0f);
+}
+
+
+/*
 Fraction of the motor current limit allowed at this temperature: 1 up to the
 derate start, falling linearly to the floor at the derate end. A NaN reading
 gives 1, and a floor of 1 turns the derating off.

@@ -274,6 +274,37 @@ void gate_faults_latch_and_warnings_do_not()
     CHECK(b.run_until([&] { return b.running_locked(); }, 2.0));
 }
 
+// The supervisor never waits on the core's telemetry, and finds a control interrupt that has
+// stopped publishing it; a flash write (which stalls everything) is not taken for one
+void a_stopped_control_interrupt_is_found()
+{
+    Board b;
+    b.set_motor_params();
+    b.run(0.2);
+    CHECK(!b.out.control_stalled);
+    CHECK(b.tel().state == CONTROL_OFF);
+
+    // A save: the update after the write sees a long gap, as a flash erase gives
+    b.in.flash_request = SUPERVISOR_FLASH_SAVE;
+    CHECK(b.run_until([&] { return b.out.write_params; }, 0.5));
+    b.in.flash_request = SUPERVISOR_FLASH_NONE;
+    b.in.now_ms += 400u;
+    b.out = b.sup.update(b.in);
+    CHECK(!b.out.control_stalled);
+
+    // The core stops: the main loop carries on, and says so once the telemetry is too old
+    uint32_t stalled_after = 0u;
+    for (uint32_t ms = 1u; ms <= 200u && !stalled_after; ms++) {
+        b.in.now_ms++;
+        b.out = b.sup.update(b.in);
+        if (b.out.control_stalled) {
+            stalled_after = ms;
+        }
+    }
+    CHECK(stalled_after > SUPERVISOR_TELEMETRY_TIMEOUT_MS - 10u);
+    CHECK(stalled_after <= SUPERVISOR_TELEMETRY_TIMEOUT_MS + 1u);
+}
+
 void derating_and_the_throttle_timeout()
 {
     Board b;
@@ -304,4 +335,5 @@ TEST_MAIN({
     a_board_that_cannot_coast_parks_for_a_save();
     gate_faults_latch_and_warnings_do_not();
     derating_and_the_throttle_timeout();
+    a_stopped_control_interrupt_is_found();
 })

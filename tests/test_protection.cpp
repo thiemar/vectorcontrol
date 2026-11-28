@@ -28,6 +28,15 @@ void braking_derates_to_zero_ten_percent_above_start()
     CHECK_NEAR(protection_braking_scale(30.0f, 20.0f), 0.0f, 1e-6);
     // No valid start voltage yet: no braking
     CHECK_NEAR(protection_braking_scale(16.0f, 0.0f), 0.0f, 1e-6);
+
+    // The core's form, with the slope worked out once, agrees
+    for (float start : {0.0f, -1.0f, 12.0f, 20.0f, 33.0f}) {
+        const float k = protection_regen_slope_per_v(start);
+        for (float v = 6.0f; v < 40.0f; v += 0.25f) {
+            CHECK_NEAR(protection_braking_scale_at(v, start, k), protection_braking_scale(v, start),
+                       1e-5);
+        }
+    }
 }
 
 void temperature_derates_linearly_to_the_floor()

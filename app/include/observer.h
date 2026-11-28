@@ -103,6 +103,7 @@ public:
                         std::max(config_.phi_min, phi_v_s_per_rad));
         sin_cos(sin_, cos_, theta_);
         i_dq_[0] = i_dq_[1] = 0.0f;
+        v_dq_[0] = v_dq_[1] = 0.0f;
         i_dq_f_[0] = i_dq_f_[1] = 0.0f;
         v_dq_f_[0] = 0.0f;
         v_dq_f_[1] = omega_ * phi_;
@@ -131,9 +132,9 @@ public:
 
         /* Voltage and back-EMF at the angle of the middle of the interval */
         rotate_(sm, cm, sin_, cos_, -0.5f * omega_ * c.t_s);
-        park_transform(dq, v_ab, sm, cm);
-        v_dq_f_[0] += (dq[0] - v_dq_f_[0]) * c.lpf;
-        v_dq_f_[1] += (dq[1] - v_dq_f_[1]) * c.lpf;
+        park_transform(v_dq_, v_ab, sm, cm);
+        v_dq_f_[0] += (v_dq_[0] - v_dq_f_[0]) * c.lpf;
+        v_dq_f_[1] += (v_dq_[1] - v_dq_f_[1]) * c.lpf;
 
         if (primed_) {
             e_ab[0] = v_ab[0] - r_2_ * (i_ab[0] + i_prev_[0]) -
@@ -197,8 +198,12 @@ public:
     float sin_next(void) const { return sin_; }
     float cos_next(void) const { return cos_; }
 
-    /* This sample's current, and the filtered current, voltage and back-EMF */
+    /*
+    This sample's current and the mean voltage before it, and the filtered
+    current, voltage and back-EMF
+    */
     const float* i_dq(void) const { return i_dq_; }
+    const float* v_dq(void) const { return v_dq_; }
     const float* i_dq_filtered(void) const { return i_dq_f_; }
     const float* v_dq_filtered(void) const { return v_dq_f_; }
     const float* e_dq_filtered(void) const { return e_dq_f_; }
@@ -233,6 +238,7 @@ private:
     float sin_ = 0.0f;
     float cos_ = 1.0f;
     float i_dq_[2] = {0.0f, 0.0f};
+    float v_dq_[2] = {0.0f, 0.0f};
     float i_dq_f_[2] = {0.0f, 0.0f};
     float v_dq_f_[2] = {0.0f, 0.0f};
     float e_dq_f_[2] = {0.0f, 0.0f};

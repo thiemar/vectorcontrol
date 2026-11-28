@@ -182,6 +182,10 @@ int main(void) {
         in.flash_request = g_node.param_write_request();
 
         const struct supervisor_output_t out = g_supervisor.update(in);
+        if (out.control_stalled) {
+            /* The control interrupt has stopped: bridge off, then reset */
+            hal_fault_stop();
+        }
         if (out.clear_gate_faults) {
             board_gate_clear();
         }

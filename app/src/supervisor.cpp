@@ -41,9 +41,12 @@ void Supervisor::init(Configuration& configuration, MotorControl& core,
 
     throttle_.reset();
     std::memset(&cmd_, 0, sizeof(cmd_));
-    cmd_.current_scale = cmd_.braking_scale = 1.0f;
+    cmd_.current_scale = 1.0f;
     std::memset(&tel_, 0, sizeof(tel_));
     std::memset(&esc_, 0, sizeof(esc_));
+    tel_sequence_ = 0u;          /* none published yet */
+    tel_fresh_ms_ = now_ms;
+    tel_timer_restart_ = true;   /* the core starts after init */
 
     params_revision_ = 0u;
     identify_count_ = 0u;
@@ -52,14 +55,38 @@ void Supervisor::init(Configuration& configuration, MotorControl& core,
     phi_locked_steps_ = 0u;
     /* Until the first resting bus voltage is seen */
     regen_start_v_ = protection.vbus_regen_max_v;
+    cmd_.regen_start_v = regen_start_v_;
+    cmd_.regen_slope_per_v = protection_regen_slope_per_v(regen_start_v_);
     last_tick_ms_ = now_ms;
     auto_save_ = flash_waiting_ = false;
-    flash_wait_start_ms_ = park_steps_ = 0u;
+    flash_wait_start_ms_ = park_serial_ = 0u;
     gate_fault_ = 0u;
     gate_fault_ms_ = last_clear_ms_ = now_ms;
 
     update_params_();
+    cmd_.serial = 1u;
     core.set_command(cmd_);
+}
+
+
+/*
+A new telemetry, if the core has published one: copied, or tried again on
+the rare copy a publish lands in. True if tel_ changed.
+*/
+bool Supervisor::read_telemetry_(void) {
+    const uint32_t seq = core_->telemetry_sequence();
+    if (seq == tel_sequence_) {
+        return false;
+    }
+    struct control_telemetry_t t;
+    for (uint32_t k = 0u; k < 3u; k++) {
+        if (core_->read_telemetry(t)) {
+            tel_ = t;
+            tel_sequence_ = seq;
+            return true;
+        }
+    }
+    return false;
 }
 
 
@@ -120,8 +147,20 @@ struct supervisor_output_t Supervisor::update(
     struct supervisor_output_t out;
     std::memset(&out, 0, sizeof(out));
 
-    tel_ = core_->telemetry();
-    take_measurements_();
+    /*
+    The core's telemetry; none for too long, outside a flash write (which
+    stalls the core and the main loop alike), and the interrupt has stopped
+    */
+    if (tel_timer_restart_) {
+        tel_timer_restart_ = false;
+        tel_fresh_ms_ = in.now_ms;
+    }
+    if (read_telemetry_()) {
+        tel_fresh_ms_ = in.now_ms;
+        take_measurements_();
+    } else if (in.now_ms - tel_fresh_ms_ > SUPERVISOR_TELEMETRY_TIMEOUT_MS) {
+        out.control_stalled = true;
+    }
     update_params_();
 
     /* Throttle; enumeration ignores it (the rotor is turned by hand) */
@@ -143,9 +182,13 @@ struct supervisor_output_t Supervisor::update(
     cmd_.current_scale = protection_temperature_scale(in.temperature_degc,
                                                       protection_);
     if (!tel_.armed && !cmd_.run && tel_.vbus_v > limits_.vbus_min_v) {
-        regen_start_v_ = protection_regen_start_v(tel_.vbus_v, protection_);
+        const float start = protection_regen_start_v(tel_.vbus_v, protection_);
+        if (start != regen_start_v_) {
+            regen_start_v_ = start;
+            cmd_.regen_start_v = start;
+            cmd_.regen_slope_per_v = protection_regen_slope_per_v(start);
+        }
     }
-    cmd_.braking_scale = protection_braking_scale(tel_.vbus_v, regen_start_v_);
 
     /* Gate driver faults latch; warnings are only reported */
     if (in.gate.fault) {
@@ -166,8 +209,10 @@ struct supervisor_output_t Supervisor::update(
 
     /*
     Flash writes: disarmed, with the bridge off (a board that cannot coast
-    is parked once its rotor is at rest), seen in a control step after the
-    park was asked for.
+    is parked once its rotor is at rest), in a telemetry from after the core
+    took the command that asked it to park. The park holds through the
+    update that orders the write, so the core cannot switch the bridge on
+    again before the main loop has written.
     */
     const bool want_flash = in.flash_request != SUPERVISOR_FLASH_NONE ||
                             auto_save_;
@@ -185,13 +230,13 @@ struct supervisor_output_t Supervisor::update(
         if (!flash_waiting_) {
             flash_waiting_ = true;
             flash_wait_start_ms_ = in.now_ms;
-            park_steps_ = tel_.steps;
+            park_serial_ = cmd_.serial + 1u;     /* the command below */
         }
         cmd_.park = true;
-        const bool safe = !tel_.bridge_on &&
+        const bool safe = int32_t(tel_.command_serial - park_serial_) >= 0 &&
+                          !tel_.bridge_on &&
                           (tel_.state == CONTROL_OFF ||
-                           tel_.state == CONTROL_FAULT) &&
-                          tel_.steps - park_steps_ >= 2u;
+                           tel_.state == CONTROL_FAULT);
         if (safe) {
             out.erase_params = in.flash_request == SUPERVISOR_FLASH_ERASE;
             out.write_params = true;
@@ -200,7 +245,7 @@ struct supervisor_output_t Supervisor::update(
             }
             auto_save_ = false;
             flash_waiting_ = false;
-            cmd_.park = false;
+            tel_timer_restart_ = true;
         } else if (in.flash_request != SUPERVISOR_FLASH_NONE &&
                    in.now_ms - flash_wait_start_ms_ >
                        SUPERVISOR_PARK_TIMEOUT_MS) {
@@ -211,6 +256,7 @@ struct supervisor_output_t Supervisor::update(
         }
     }
 
+    cmd_.serial++;
     core_->set_command(cmd_);
     update_esc_state_(in);
     return out;

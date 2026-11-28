@@ -22,8 +22,10 @@ SOFTWARE.
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include "motor_control.h"
+#include "protection.h"
 
 
 /* Observer and current loop bandwidths relative to ctl_bw */
@@ -101,7 +103,8 @@ void MotorControl::init(const struct control_limits_t& limits) {
     identifier_.configure(limits.t_s, limits.pwm_period_s, limits.identify);
 
     std::memset(&cmd_, 0, sizeof(cmd_));
-    cmd_.current_scale = cmd_.braking_scale = 1.0f;
+    cmd_.current_scale = 1.0f;
+    braking_scale_ = 1.0f;
     std::memset(&params_, 0, sizeof(params_));
     std::memset(&config_, 0, sizeof(config_));
     params_revision_ = 0u;
@@ -132,6 +135,15 @@ void MotorControl::init(const struct control_limits_t& limits) {
     identified_rs_r_ = identified_ls_h_ = 0.0f;
     purpose_ = PURPOSE_RUN;
     enter_(CONTROL_OFF);
+
+    std::memset(sums_, 0, sizeof(sums_));
+    sums_bank_ = 0u;
+    tel_step_ = 0u;
+    tel_period_ = std::max<uint32_t>(uint32_t(CONTROL_TELEMETRY_S / limits.t_s + 0.5f),
+                           CONTROL_TELEMETRY_WORDS);
+    tel_inv_count_ = 0.0f;
+    tel_state_ = state_;
+    tel_fault_ = fault_;
 }
 
 
@@ -359,7 +371,7 @@ void MotorControl::step(const struct drive_sample_t& in,
             */
             const float omega = observer_.omega();
             const float limit = config_.braking_current_a *
-                                cmd_.current_scale * cmd_.braking_scale;
+                                cmd_.current_scale * braking_scale_;
             const float i_ref = -signf_(omega) *
                 std::min(limit, std::max(0.125f * config_.accel_current_a,
                                          0.5f));
@@ -428,8 +440,11 @@ void MotorControl::finish(void) {
     part way through
     */
     (void)command_.try_read(cmd_);
+    braking_scale_ = protection_braking_scale_at(
+        vbus_v_, cmd_.regen_start_v, cmd_.regen_slope_per_v);
     audio_update_();
 
+    const bool observed = observe_pending_;
     if (observe_pending_) {
         observe_pending_ = false;
         observer_.update(observe_i_ab_, observe_v_ab_, observe_direction_,
@@ -486,7 +501,7 @@ void MotorControl::finish(void) {
             break;
     }
 
-    write_telemetry_(vbus_v_);
+    telemetry_step_(observed);
 }
 
 
@@ -800,7 +815,7 @@ float MotorControl::run_reference_(float vbus) {
 
     if (i_ref * omega < 0.0f) {
         limit = config_.braking_current_a * cmd_.current_scale *
-                cmd_.braking_scale;
+                braking_scale_;
     } else {
         limit = config_.max_current_a * cmd_.current_scale;
     }
@@ -880,38 +895,162 @@ void MotorControl::observe_(const float i_ab[2], const float v_mean[2],
 }
 
 
-void MotorControl::write_telemetry_(float vbus) {
+static inline uint32_t bits_(float x) {
+    uint32_t w;
+    std::memcpy(&w, &x, sizeof(w));
+    return w;
+}
+
+
+bool MotorControl::armed_(void) const {
+    return state_ == CONTROL_RUN || state_ == CONTROL_STOP ||
+           state_ == CONTROL_IDENTIFY ||
+           ((state_ == CONTROL_PROBE || state_ == CONTROL_TRACK) &&
+            purpose_ == PURPOSE_RUN);
+}
+
+
+bool MotorControl::bridge_on_(void) const {
+    return state_ != CONTROL_OFF && state_ != CONTROL_FAULT;
+}
+
+
+/* The words of control_telemetry_t that hold the byte-sized fields */
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "words as stored");
+static_assert(sizeof(struct control_telemetry_t) ==
+              4u * CONTROL_TELEMETRY_WORDS, "whole words");
+static_assert(offsetof(struct control_telemetry_t, state) == 32u &&
+              offsetof(struct control_telemetry_t, armed) == 33u &&
+              offsetof(struct control_telemetry_t, bridge_on) == 34u &&
+              offsetof(struct control_telemetry_t, locked) == 35u &&
+              offsetof(struct control_telemetry_t, stationary) == 36u &&
+              offsetof(struct control_telemetry_t, direction) == 37u &&
+              offsetof(struct control_telemetry_t, reverse) == 38u &&
+              offsetof(struct control_telemetry_t, angle_rad) == 40u &&
+              offsetof(struct control_telemetry_t, omega_rad_per_s) == 48u &&
+              offsetof(struct control_telemetry_t, i_dq_a) == 60u &&
+              offsetof(struct control_telemetry_t, power_w) == 76u,
+              "telemetry_word_ follows the layout");
+
+
+uint32_t MotorControl::state_word_(void) const {
+    return uint32_t(state_) | uint32_t(armed_()) << 8u |
+           uint32_t(bridge_on_()) << 16u | uint32_t(locked_) << 24u;
+}
+
+
+uint32_t MotorControl::flags_word_(void) const {
+    const int8_t direction = params_.reverse ? int8_t(-direction_) : direction_;
+    return uint32_t(stationary_) | uint32_t(uint8_t(direction)) << 8u |
+           uint32_t(params_.reverse) << 16u;
+}
+
+
+/* Word k of the telemetry: now, or the last period's average */
+uint32_t MotorControl::telemetry_word_(uint32_t k) {
+    const struct telemetry_sums_t& s = sums_[sums_bank_ ^ 1u];
+    const float n = tel_inv_count_;
+    const float mirror = params_.reverse ? -1.0f : 1.0f;
+
+    switch (k) {
+        case 0u: return cmd_.serial;
+        case 1u: return identify_count_;
+        case 2u: return bits_(identified_rs_r_);
+        case 3u: return bits_(identified_ls_h_);
+        case 4u: return params_revision_;
+        case 5u: return phi_locked_steps_;
+        case 6u: return steps_;
+        case 7u: return fault_;
+        case 8u: return state_word_();
+        case 9u: return flags_word_();
+        case 10u: return bits_(mirror * observer_.theta());
+        case 11u: return bits_(observer_.phi());
+        case 12u: return bits_(mirror * observer_.omega());
+        case 13u: return bits_(i_ref_a_);
+        case 14u: return bits_(vbus_v_);
+        case 15u: return bits_(s.i_d * n);
+        case 16u: return bits_(s.i_q * n);
+        case 17u: return bits_(s.v_d * n);
+        case 18u: return bits_(s.v_q * n);
+        default: return bits_(float(0.86602540378) * s.power * n);
+    }
+}
+
+
+/*
+Every step: this step into the period's sums, and while the words of the
+last period are not all out, one more of them. The same work every step, but
+for the step that starts a period (it clears the new sums) and the one after
+(one division).
+*/
+void MotorControl::telemetry_step_(bool observed) {
+    struct telemetry_sums_t& s = sums_[sums_bank_];
+    const float on = observed ? 1.0f : 0.0f;
+    const float* i = observer_.i_dq();
+    const float* v = observer_.v_dq();
+    const float i_d = on * i[0], i_q = on * i[1];
+    const float v_d = on * v[0], v_q = on * v[1];
+    s.i_d += i_d;
+    s.i_q += i_q;
+    s.v_d += v_d;
+    s.v_q += v_q;
+    s.power += v_d * i_d + v_q * i_q;
+    s.count++;
+
+    const uint32_t k = tel_step_;
+    if (k < CONTROL_TELEMETRY_WORDS) {
+        if (k == 0u) {
+            const uint32_t count = sums_[sums_bank_ ^ 1u].count;
+            tel_inv_count_ = count ? 1.0f / float(count) : 0.0f;
+        }
+        telemetry_.put(k, telemetry_word_(k));
+        if (k == CONTROL_TELEMETRY_WORDS - 1u) {
+            telemetry_.publish();
+        }
+    }
+
+    if (++tel_step_ >= tel_period_ || state_ != tel_state_ ||
+            fault_ != tel_fault_) {
+        tel_step_ = 0u;
+        tel_state_ = state_;
+        tel_fault_ = fault_;
+        sums_bank_ ^= 1u;
+        std::memset(&sums_[sums_bank_], 0, sizeof(sums_[0]));
+    }
+}
+
+
+struct control_telemetry_t MotorControl::snapshot(void) const {
     struct control_telemetry_t t;
     const float mirror = params_.reverse ? -1.0f : 1.0f;
     const float* i = observer_.i_dq_filtered();
     const float* v = observer_.v_dq_filtered();
 
+    std::memset(&t, 0, sizeof(t));
+    t.command_serial = cmd_.serial;
+    t.identify_count = identify_count_;
+    t.identified_rs_r = identified_rs_r_;
+    t.identified_ls_h = identified_ls_h_;
+    t.params_revision = params_revision_;
+    t.phi_locked_steps = phi_locked_steps_;
     t.steps = steps_;
+    t.fault = fault_;
     t.state = state_;
-    t.armed = state_ == CONTROL_RUN || state_ == CONTROL_STOP ||
-              state_ == CONTROL_IDENTIFY ||
-              ((state_ == CONTROL_PROBE || state_ == CONTROL_TRACK) &&
-               purpose_ == PURPOSE_RUN);
-    t.bridge_on = state_ != CONTROL_OFF && state_ != CONTROL_FAULT;
+    t.armed = armed_();
+    t.bridge_on = bridge_on_();
     t.locked = locked_;
     t.stationary = stationary_;
-    t.direction = int8_t(mirror * float(direction_));
+    t.direction = params_.reverse ? int8_t(-direction_) : direction_;
     t.reverse = params_.reverse;
-    t.fault = fault_;
-    t.omega_rad_per_s = mirror * observer_.omega();
     t.angle_rad = mirror * observer_.theta();
+    t.phi_v_s_per_rad = observer_.phi();
+    t.omega_rad_per_s = mirror * observer_.omega();
     t.i_dq_a[0] = i[0];
     t.i_dq_a[1] = i[1];
     t.v_dq_v[0] = v[0];
     t.v_dq_v[1] = v[1];
     t.i_ref_a = i_ref_a_;
-    t.vbus_v = vbus;
-    t.phi_v_s_per_rad = observer_.phi();
+    t.vbus_v = vbus_v_;
     t.power_w = float(0.86602540378) * (v[0] * i[0] + v[1] * i[1]);
-    t.params_revision = params_revision_;
-    t.phi_locked_steps = phi_locked_steps_;
-    t.identify_count = identify_count_;
-    t.identified_rs_r = identified_rs_r_;
-    t.identified_ls_h = identified_ls_h_;
-    telemetry_.write(t);
+    return t;
 }

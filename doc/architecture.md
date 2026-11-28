@@ -3,8 +3,8 @@
 The firmware has three execution contexts: the control interrupt (the ADC's end of conversion,
 at the highest priority), the CAN receive interrupt, and the main loop. Everything that decides
 how the motor is driven runs in the control interrupt; everything that talks to the bus, the
-flash or the gate driver's SPI runs in the main loop. They share state only through seqlocks
-(`app/include/seqlock.h`).
+flash or the gate driver's SPI runs in the main loop. They share state only through
+`app/include/seqlock.h`, and neither ever waits for the other.
 
 ## Layers
 
@@ -100,12 +100,25 @@ which those states allow for.
 | --- | --- | --- | --- |
 | main loop | core | throttle, run, beeps, derating, external fault, tracking, park | `MotorControl::set_command` (seqlock), read in `finish` |
 | main loop | core | motor and control parameters with their revision | `MotorControl::set_params` (seqlock) |
-| core | main loop | state, fault, speed, angle, d-q current and voltage, power, phi, identification results | `MotorControl::telemetry` (seqlock), written in `finish` |
+| core | main loop | state, fault, speed, angle, d-q current and voltage, power, phi, identification results | `MotorControl::read_telemetry` (`WordPublisher`): every 10 ms, and within 20 steps of a state or fault change, one word per step from `finish` into the back of two buffers, then a swap; currents, voltages and power averaged over the period |
 | control interrupt | main loop | gate driver awake (a number per enable, 0 while off or waking) | `drive_gate_awake` |
 | CAN interrupt | main loop | received frames | the queue in `can.cpp` |
 
 Only the control interrupt writes the core's state, and the core owns its state machine (review
 issue 17): the main loop asks, through the command, and the core decides.
+
+Nothing here waits. The interrupt cannot wait for the main loop, and the main loop must not wait
+for the interrupt: an earlier version had the main loop retry a 76-byte telemetry copy, a byte at
+a time, which the interrupt rewrote every step; in RUN, with the interrupt taking about 90 % of
+the CPU, no copy ever finished, the main loop stopped kicking the watchdog, and the ESC reset as
+it started to run. Now the supervisor copies the telemetry only when a new one is out, keeps its
+last good copy if a swap lands in the copy, and if none comes for 50 ms (outside a flash write)
+takes the control interrupt for stopped, switches the bridge off and lets the watchdog reset the
+MCU. `memcpy` and `memset` go a word at a time (`app/src/memory.c`; the NuttX layer's went a
+byte at a time).
+
+A flash write waits for a telemetry that echoes the serial of the command that asked the core to
+park, with the bridge off, and the park holds through the update that orders the write.
 
 ## The bridge and the gate driver
 

@@ -23,6 +23,7 @@ SOFTWARE.
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
+#include <limits>
 #include "protection.h"
 
 
@@ -36,6 +37,12 @@ float protection_regen_start_v(
     full is protected too, but never above the board's rating.
     */
     return std::min(boot_vbus_v, limits.vbus_regen_max_v);
+}
+
+
+float protection_regen_slope_per_v(float regen_start_v) {
+    return regen_start_v > 0.0f ? 10.0f / regen_start_v :
+                                  std::numeric_limits<float>::max();
 }
 
 

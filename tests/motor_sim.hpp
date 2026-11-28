@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "motor_control.h"
+#include "protection.h"
 
 namespace vectorcontrol::test {
 
@@ -183,7 +184,9 @@ inline const double v_zero[2] = {0.0, 0.0};
 inline control_command_t idle_command()
 {
     control_command_t c{};
-    c.current_scale = c.braking_scale = 1.0f;
+    c.current_scale = 1.0f;
+    c.regen_start_v = 1e3f;      // braking not derated
+    c.regen_slope_per_v = 0.0f;
     return c;
 }
 
@@ -283,7 +286,7 @@ struct DriveSim {
         }
     }
 
-    control_telemetry_t tel() const { return core.telemetry(); }
+    control_telemetry_t tel() const { return core.snapshot(); }
 };
 
 // Electrical angle difference, wrapped to +/- pi
