@@ -101,7 +101,7 @@ CONTROL_INLINE void MotorControl::step(const struct drive_sample_t& in,
 
     /* Faults: the drive's, the bus, the gate driver's (from the supervisor) */
     if (UNLIKELY((in.fault | cmd_->external_fault) != 0u ||
-                 vbus > limits_.vbus_trip_v)) {
+                 vbus > vbus_trip_v_)) {
         fault_check_(in.fault, vbus);
     }
 
@@ -165,6 +165,10 @@ CONTROL_INLINE void MotorControl::finish(void) {
     if (UNLIKELY(cmd_->beep_count != beep_count_seen_)) {
         audio_update_();
     }
+    /* A zero throttle or the command timeout ends a flight */
+    if (UNLIKELY(in_flight_ && !cmd_->run)) {
+        land_();
+    }
 
     if (LIKELY(observe_)) {
         /* Forced until locked, phi adapted once locked (as the step's state asks) */
@@ -182,6 +186,7 @@ CONTROL_INLINE void MotorControl::finish(void) {
             locked_ = locked;
             phi_locked_steps_ += locked ? 1u : 0u;
             unlocked_steps_ = locked ? 0u : unlocked_steps_ + 1u;
+            flight_steps_ = locked ? flight_steps_ + 1u : 0u;
             i_ref_a_ = i_run;
             if (UNLIKELY(unlocked_steps_ > stall_steps_)) {
                 enter_fault_(CONTROL_FAULT_STALL);
@@ -191,6 +196,9 @@ CONTROL_INLINE void MotorControl::finish(void) {
             } else if (UNLIKELY(cmd_->throttle * direction_ < 0.0f) &&
                        (!locked || slow_())) {
                 reverse_(drive_limit, brake_limit);
+            } else if (UNLIKELY(flight_steps_ == c.takeoff_steps)) {
+                /* Locked (so neither stalled nor reversing), still commanded */
+                take_off_();
             }
             break;
 
@@ -232,10 +240,12 @@ CONTROL_INLINE void MotorControl::finish(void) {
             break;
 
         case CONTROL_FAULT:
-            if (UNLIKELY(steps_ - state_since_ >= fault_hold_steps_ &&
-                         !cmd_->run &&
-                         !cmd_->external_fault && !drive_fault_ &&
-                         vbus_v_ < 0.95f * limits_.vbus_trip_v)) {
+            /* In flight, only until the supervisor has cleared the gate driver */
+            if (UNLIKELY(!cmd_->external_fault && !drive_fault_ &&
+                         (in_flight_ ||
+                          (steps_ - state_since_ >= fault_hold_steps_ &&
+                           !cmd_->run &&
+                           vbus_v_ < 0.95f * limits_.vbus_trip_v)))) {
                 fault_ = 0u;
                 probe_holdoff_ = 0u;
                 enter_off_();
@@ -261,9 +271,10 @@ CONTROL_INLINE void MotorControl::disarmed_(void) {
         /*
         With the bridge off nothing depends on the parameters: take a change
         now, so the disarmed behaviour (tracking where the board cannot
-        coast, beeps) follows it too.
+        coast, beeps) follows it too. Not in flight: a restart keeps the
+        parameters the flight started with.
         */
-        if (UNLIKELY(setup_pending_ != 0u)) {
+        if (UNLIKELY(setup_pending_ != 0u) && !in_flight_) {
             (void)take_setup_();
         }
     }
@@ -417,11 +428,13 @@ static_assert(offsetof(struct control_telemetry_t, state) == 32u &&
               offsetof(struct control_telemetry_t, stationary) == 36u &&
               offsetof(struct control_telemetry_t, direction) == 37u &&
               offsetof(struct control_telemetry_t, reverse) == 38u &&
+              offsetof(struct control_telemetry_t, in_flight) == 39u &&
               offsetof(struct control_telemetry_t, angle_rad) == 40u &&
               offsetof(struct control_telemetry_t, omega_rad_per_s) == 48u &&
               offsetof(struct control_telemetry_t, average_steps) == 60u &&
               offsetof(struct control_telemetry_t, i_dq_a) == 64u &&
-              offsetof(struct control_telemetry_t, power_w) == 80u,
+              offsetof(struct control_telemetry_t, power_w) == 80u &&
+              offsetof(struct control_telemetry_t, flight_fault) == 84u,
               "telemetry_word_ follows the layout");
 
 
@@ -435,7 +448,7 @@ CONTROL_INLINE uint32_t MotorControl::flags_word_(void) const {
     const bool reverse = params_->reverse;
     const int8_t direction = int8_t(reverse ? -direction_ : direction_);
     return uint32_t(stationary_) | uint32_t(uint8_t(direction)) << 8u |
-           uint32_t(reverse) << 16u;
+           uint32_t(reverse) << 16u | uint32_t(in_flight_) << 24u;
 }
 
 
@@ -464,7 +477,8 @@ CONTROL_INLINE uint32_t MotorControl::telemetry_word_(uint32_t k) const {
         case 17u: return bits_(s.i_q);
         case 18u: return bits_(s.v_d);
         case 19u: return bits_(s.v_q);
-        default: return bits_(s.power);   /* 20, and the scratch word */
+        case 20u: return bits_(s.power);
+        default: return flight_fault_;    /* 21, and the scratch word */
     }
 }
 

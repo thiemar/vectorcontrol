@@ -133,6 +133,11 @@ control core against a permanent-magnet motor model with the drive's sample and 
   cause has gone; the supervisor then also clears the gate driver's latch. A HardFault or any
   other unhandled exception clears TIM1 MOE, drops EN_GATE where the board has it, and waits
   for the independent watchdog (about 0.5 s), which the main loop kicks.
+- **In flight.** With `ctl_flight_override = 1`, once the motor has run locked for
+  `ctl_takeoff_s` (1 s) no limit stops it until a zero throttle or the command timeout:
+  overvoltage and the overcurrent trip are ignored, a stall or a gate driver fault starts it
+  again, and nothing derates. Each is reported as health ERROR until the next arm. See
+  [`doc/architecture.md`](doc/architecture.md#in-flight).
 - **Derating.** Braking current derates from the lower of the resting bus voltage (taken
   while disarmed) and the board's `BOARD_VBUS_REGEN_MAX_V`, reaching zero 10 % higher, applied
   by the core at every control step. The

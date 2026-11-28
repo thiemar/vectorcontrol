@@ -67,11 +67,24 @@ States (control_state_t):
     STOP      braking to a low speed after a zero throttle or a timeout
     BEEP      an open-loop tone with the rotor at rest (beeps while OFF)
     FAULT     bridge off until the cause has gone and the motor is disarmed
+              (in flight, until the gate driver has been cleared)
 
 Arming (run = true while OFF or TRACK) takes the latest parameters, then
 probes the rotor: at rest it identifies R and L if asked and starts; turning,
 it initialises the observer from the probe, tracks it for
 CONTROL_SETTLE_S, then runs.
+
+In flight (the flight_override parameter): once RUN has been locked for
+takeoff_s without a break, no limit stops the motor until run goes false (a
+zero throttle or the command timeout). A bus overvoltage does not trip, and
+the drive's phase overcurrent trip switches the outputs off only until the
+step's output. A stall,
+or a probe over its current, starts the motor again from a probe, as at an
+arm (without new parameters, and below the minimum bus voltage too); a gate
+driver fault shuts the bridge down only until the supervisor has cleared it
+(it does so at once in flight), then starts again the same way. Each is
+reported in the telemetry (flight_fault) instead of latching a fault, and
+the supervisor does not derate for temperature.
 
 Constant time. Every control step does the same work whatever the state:
 the observer update, the current loop, the outer loop, the lock test and a
@@ -135,6 +148,8 @@ struct control_params_t {
     float braking_frac;      /* braking current limit / max_current_a */
     bool reverse;            /* mirror the direction of rotation */
     bool identify;           /* measure R and L at this arm */
+    bool flight_override;    /* past takeoff, no limit stops the motor */
+    float takeoff_s;         /* takeoff: RUN locked for this long */
 };
 
 
@@ -188,7 +203,7 @@ struct control_telemetry_t {
     int8_t direction;             /* commanded rotation (motor frame), 0 if none */
     bool reverse;                 /* the direction parameter in use: the
                                      throttle's frame is the motor's mirrored */
-    uint8_t reserved;
+    bool in_flight;               /* past takeoff with the flight override */
     float angle_rad;              /* electrical, in the motor's frame */
     float phi_v_s_per_rad;
     float omega_rad_per_s;        /* electrical, in the motor's frame (the
@@ -201,11 +216,16 @@ struct control_telemetry_t {
     float i_dq_a[2];
     float v_dq_v[2];
     float power_w;                /* real power into the motor; negative regenerates */
+    /*
+    The last fault the flight override did not latch (low 16 bits), and
+    how many since the arm (high 16, saturating); 0 if none
+    */
+    uint32_t flight_fault;
 };
 
 /* The telemetry period, and how many words it is */
 #define CONTROL_TELEMETRY_S 0.01f
-#define CONTROL_TELEMETRY_WORDS 21u
+#define CONTROL_TELEMETRY_WORDS 22u
 
 /*
 Constants derived from the parameters (MotorControl::derive, in the main
@@ -222,6 +242,7 @@ struct control_config_t {
     float w_c;                    /* current loop bandwidth, rad/s */
     float inv_t;                  /* 1 / T */
     float outer_lpf;              /* outer loop low-pass per step */
+    uint32_t takeoff_steps;       /* RUN locked this long: in flight (or never) */
     struct current_loop_config_t current;
     struct observer_config_t observer;
 };
@@ -356,6 +377,8 @@ private:
     void enter_(enum control_state_t state);
     void enter_off_(void);
     void enter_fault_(uint32_t code);
+    void take_off_(void);
+    void land_(void);
     bool trusted_(void) const { return !params_->identify || identified_; }
     void arm_(void);
     void disarmed_(void);
@@ -408,6 +431,7 @@ private:
     bool stationary_;
     bool identified_;            /* config_ R/L measured since the last arm */
     bool have_params_;
+    bool in_flight_;             /* past takeoff with the flight override */
 
     /* Time limits in steps, from limits_.t_s */
     uint32_t settle_steps_, stall_steps_, stop_steps_, fault_hold_steps_;
@@ -415,6 +439,7 @@ private:
 
     float i_ref_a_;              /* the current for the next step */
     float vbus_v_;               /* this step's bus voltage, for finish */
+    float vbus_trip_v_;          /* limits_.vbus_trip_v, or never in flight */
     float lead_s_;               /* sample to the middle of its output: 3T/2 - P/2 */
     float v_weight_;             /* P / 2T: the last output's share of a period */
 
@@ -436,6 +461,8 @@ private:
 
     uint32_t unlocked_steps_;
     uint32_t phi_locked_steps_;
+    uint32_t flight_steps_;      /* RUN locked without a break, to takeoff */
+    uint32_t flight_fault_;      /* telemetry flight_fault */
     uint32_t identify_count_;
     float identified_rs_r_, identified_ls_h_;
 

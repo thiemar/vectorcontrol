@@ -55,7 +55,7 @@ parameters (have_params_).
 */
 static const struct control_params_t kStandIn = {
     0.1f, 20e-6f, 1000.0f, 14u, 1.0f, 1.0f, 0.5f, 50.0f, 1.0f, 1.0f,
-    false, false
+    false, false, false, 1.0f
 };
 
 
@@ -131,6 +131,8 @@ void MotorControl::derive(const struct control_params_t& p, float rs_r,
     out.w_c = float(2.0 * M_PI) * CONTROL_CURRENT_BW_RATIO * p.bandwidth_hz;
     out.inv_t = 1.0f / t;
     out.outer_lpf = t / (t + rc);
+    out.takeoff_steps = p.flight_override ?
+                        std::max<uint32_t>(steps_for_(p.takeoff_s, t), 1u) : UINT32_MAX;
 
     out.current.max_voltage_v = p.max_voltage_v;
     out.current.modulation = limits.max_modulation;
@@ -186,6 +188,9 @@ void MotorControl::init(const struct control_limits_t& limits) {
 
     fault_ = 0u;
     drive_fault_ = 0u;
+    in_flight_ = false;
+    vbus_trip_v_ = limits.vbus_trip_v;
+    flight_steps_ = flight_fault_ = 0u;
     steps_ = 0u;
     probe_holdoff_ = 0u;
     identified_ = false;
@@ -302,7 +307,26 @@ CONTROL_RARE void MotorControl::enter_off_(void) {
 
 
 CONTROL_RARE void MotorControl::enter_fault_(uint32_t code) {
-    fault_ = code;
+    if (in_flight_) {
+        /* Reported, not latched: the low half the code, the high half a count */
+        const uint32_t count = std::min<uint32_t>((flight_fault_ >> 16u) + 1u,
+                                                  0xFFFFu);
+        flight_fault_ = (code & 0xFFFFu) | count << 16u;
+        if (code == CONTROL_FAULT_PHASE_OVERCURRENT) {
+            /* The drive switched the outputs off: this step's output turns them on */
+            return;
+        }
+        if (code != cmd_->external_fault) {
+            /* A stall, or a probe over its current: start again from a probe */
+            enter_off_();
+            return;
+        }
+        /*
+        The gate driver's: shut down (which also clears a latch that EN_GATE
+        clears) until the supervisor has cleared it, then start again
+        */
+    }
+    fault_ = in_flight_ ? 0u : code;
     locked_ = false;
     direction_ = 0.0f;
     audio_steps_ = 0u;
@@ -310,6 +334,22 @@ CONTROL_RARE void MotorControl::enter_fault_(uint32_t code) {
     current_.reset();
     observe_ = false;
     enter_(CONTROL_FAULT);
+}
+
+
+/* RUN locked for takeoff_s with the flight override */
+CONTROL_RARE void MotorControl::take_off_(void) {
+    in_flight_ = true;
+    vbus_trip_v_ = 3.0e38f;
+    tel_end_ = 0u;
+}
+
+
+/* run went false: limits apply again */
+CONTROL_RARE void MotorControl::land_(void) {
+    in_flight_ = false;
+    vbus_trip_v_ = limits_.vbus_trip_v;
+    tel_end_ = 0u;
 }
 
 
@@ -339,6 +379,7 @@ CONTROL_RARE void MotorControl::begin_run_(void) {
     }
     stationary_ = false;
     phi_locked_steps_ = 0u;
+    flight_steps_ = 0u;
     enter_(CONTROL_RUN);
     i_ref_a_ = 0.0f;
 }
@@ -431,12 +472,20 @@ CONTROL_RARE void MotorControl::fault_check_(uint32_t drive_fault,
 
 
 CONTROL_RARE void MotorControl::arm_(void) {
-    (void)take_setup_();
-    if (vbus_v_ < limits_.vbus_min_v || !have_params_) {
+    /* In flight, a restart: the same parameters, whatever the bus voltage */
+    if (!in_flight_) {
+        (void)take_setup_();
+        if (vbus_v_ < limits_.vbus_min_v) {
+            return;
+        }
+        flight_fault_ = 0u;
+        /* An arm measures R and L again until the supervisor has stored
+           them; a restart in flight keeps what this flight measured */
+        identified_ = false;
+    }
+    if (!have_params_) {
         return;
     }
-    /* An arm measures R and L again until the supervisor has stored them */
-    identified_ = false;
     if (state_ == CONTROL_OFF) {
         if (!probe_holdoff_) {
             begin_probe_(PURPOSE_RUN);
@@ -728,6 +777,7 @@ struct control_telemetry_t MotorControl::snapshot(void) const {
     t.stationary = stationary_;
     t.direction = int8_t(params_->reverse ? -direction_ : direction_);
     t.reverse = params_->reverse;
+    t.in_flight = in_flight_;
     t.angle_rad = mirror_ * observer_.theta();
     t.phi_v_s_per_rad = observer_.phi();
     t.omega_rad_per_s = mirror_ * observer_.omega();
@@ -739,5 +789,6 @@ struct control_telemetry_t MotorControl::snapshot(void) const {
     t.i_ref_a = i_ref_a_;
     t.vbus_v = vbus_v_;
     t.power_w = float(0.86602540378) * s.power * n;
+    t.flight_fault = flight_fault_;
     return t;
 }

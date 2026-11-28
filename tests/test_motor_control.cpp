@@ -420,6 +420,140 @@ void drive_and_gate_driver_faults_latch()
     }
 }
 
+// ctl_flight_override, with a short takeoff
+void set_flight_override(Rig& r, float takeoff_s)
+{
+    control_params_t p = test_params(r.m);
+    p.flight_override = true;
+    p.takeoff_s = takeoff_s;
+    r.d.core.set_params(p, 2u);
+}
+
+void before_takeoff_limits_still_apply()
+{
+    Rig r;
+    set_flight_override(r, 0.3f);
+    r.arm(0.3f);
+    CHECK(r.run_until(CONTROL_RUN, 0.1));
+    r.run(0.1);
+    CHECK(r.tel().locked);
+    CHECK(!r.tel().in_flight);
+    r.d.vbus_v = 33.0f;
+    r.step();
+    CHECK(r.tel().state == CONTROL_FAULT);
+    CHECK(r.tel().fault == CONTROL_FAULT_VBUS_OVERVOLTAGE);
+    CHECK(r.tel().flight_fault == 0u);
+}
+
+void in_flight_no_limit_stops_the_motor()
+{
+    Rig r;
+    set_flight_override(r, 0.2f);
+    r.arm(0.3f);
+    r.run(0.6);
+    check_running_forward(r, 2000.0);
+    CHECK(r.tel().in_flight);
+
+    // The bus over its trip: carries on
+    r.d.vbus_v = 33.0f;
+    r.run(0.05);
+    check_running_forward(r, 2000.0);
+    r.d.vbus_v = 16.0f;
+
+    // The drive's overcurrent trip: the outputs come back on at once
+    r.d.fault = CONTROL_FAULT_PHASE_OVERCURRENT;
+    r.step();
+    CHECK(r.tel().state == CONTROL_RUN);
+    CHECK(r.d.out.bridge == DRIVE_BRIDGE_ON);
+    CHECK((r.tel().flight_fault & 0xFFFFu) == CONTROL_FAULT_PHASE_OVERCURRENT);
+    CHECK((r.tel().flight_fault >> 16u) == 1u);
+    r.run(0.05);
+    check_running_forward(r, 2000.0);
+
+    // A gate driver fault: shut down until it is cleared, then the turning rotor caught again
+    r.c.external_fault = 0x1004u;
+    r.command();
+    r.step();
+    CHECK(r.d.out.bridge == DRIVE_BRIDGE_SHUTDOWN);
+    CHECK(r.tel().state == CONTROL_FAULT);
+    CHECK(r.tel().fault == 0u);
+    CHECK((r.tel().flight_fault & 0xFFFFu) == 0x1004u);
+    r.run(0.02);
+    CHECK(r.tel().state == CONTROL_FAULT);
+    r.c.external_fault = 0u;
+    r.command();
+    CHECK(r.run_until(CONTROL_TRACK, 0.01));
+    CHECK(r.run_until(CONTROL_RUN, 0.05));
+    r.run(0.2);
+    check_running_forward(r, 2000.0);
+    CHECK(r.tel().in_flight);
+
+    // A held rotor: no stall fault, started again and again until it turns
+    r.m.hold_speed = true;
+    r.m.omega_rad_per_s = 0.0;
+    bool faulted = false;
+    for (int k = 0; k < int(3.0 / 32e-6); k++) {
+        r.step();
+        faulted = faulted || r.tel().state == CONTROL_FAULT;
+    }
+    CHECK(!faulted);
+    CHECK((r.tel().flight_fault & 0xFFFFu) == CONTROL_FAULT_STALL);
+    r.m.hold_speed = false;
+    r.run(1.0);
+    check_running_forward(r, 2000.0);
+    CHECK(r.tel().in_flight);
+
+    // A zero throttle ends the flight: limits apply again
+    r.disarm();
+    r.step();
+    CHECK(!r.tel().in_flight);
+    r.d.vbus_v = 33.0f;
+    r.step();
+    CHECK(r.tel().state == CONTROL_FAULT);
+    CHECK(r.tel().fault == CONTROL_FAULT_VBUS_OVERVOLTAGE);
+}
+
+void a_restart_in_flight_keeps_the_measured_r_and_l()
+{
+    Rig r;
+    r.m.hold_speed = true;   // at rest
+    control_params_t p = test_params(r.m, true);
+    p.rs_r = 1e-3f;
+    p.ls_h = 1e-3f;
+    p.flight_override = true;
+    p.takeoff_s = 0.2f;
+    r.d.core.set_params(p, 5u);
+    r.arm(0.3f);
+    CHECK(r.run_until(CONTROL_IDENTIFY, 0.05));
+    CHECK(r.run_until(CONTROL_RUN, 1.0));
+    r.m.hold_speed = false;
+    r.run(0.6);
+    check_running_forward(r, 2000.0);
+    CHECK(r.tel().in_flight);
+    CHECK(r.tel().identify_count == 1u);
+
+    // A restart in flight (here after a gate driver fault) catches the
+    // turning rotor on the R and L this flight measured: no TURNING fault
+    // for want of a measurement, no identification
+    r.c.external_fault = 0x1004u;
+    r.command();
+    r.run(0.02);
+    CHECK(r.tel().state == CONTROL_FAULT);
+    r.c.external_fault = 0u;
+    r.command();
+    bool identifying = false;
+    for (int k = 0; k < int(0.3 / 32e-6); k++) {
+        r.step();
+        identifying = identifying || r.tel().state == CONTROL_IDENTIFY;
+    }
+    CHECK(!identifying);
+    CHECK((r.tel().flight_fault & 0xFFFFu) == 0x1004u);
+    CHECK((r.tel().flight_fault >> 16u) == 1u);
+    check_running_forward(r, 2000.0);
+    CHECK(r.tel().identify_count == 1u);
+    CHECK(r.tel().in_flight);
+}
+
 void does_not_arm_below_the_minimum_bus_voltage()
 {
     Rig r;
@@ -658,6 +792,9 @@ TEST_MAIN({
     a_held_rotor_stalls();
     bus_overvoltage_faults_at_once();
     drive_and_gate_driver_faults_latch();
+    before_takeoff_limits_still_apply();
+    in_flight_no_limit_stops_the_motor();
+    a_restart_in_flight_keeps_the_measured_r_and_l();
     does_not_arm_below_the_minimum_bus_voltage();
     parameters_apply_at_the_next_arm();
     identifies_r_and_l_when_asked();

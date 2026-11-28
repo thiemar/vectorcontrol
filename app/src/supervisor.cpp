@@ -62,6 +62,8 @@ void Supervisor::init(Configuration& configuration, MotorControl& core,
     flash_wait_start_ms_ = park_serial_ = 0u;
     gate_fault_ = 0u;
     gate_fault_ms_ = last_clear_ms_ = now_ms;
+    overridden_ = flight_faults_seen_ = 0u;
+    run_last_ = false;
 
     update_params_();
     cmd_.serial = 1u;
@@ -178,9 +180,32 @@ struct supervisor_output_t Supervisor::update(
         cmd_.beep_duration_s = in.beep_duration_s;
     }
 
-    /* Derating */
-    cmd_.current_scale = protection_temperature_scale(in.temperature_degc,
+    /*
+    Derating, but not in flight with the override. A new arm starts the
+    record of the limits the override ignored.
+    */
+    const bool flying = tel_.in_flight;
+    if (cmd_.run && !run_last_) {
+        overridden_ = 0u;
+    }
+    run_last_ = cmd_.run;
+    const float derate = protection_temperature_scale(in.temperature_degc,
                                                       protection_);
+    cmd_.current_scale = flying ? 1.0f : derate;
+    if (flying) {
+        const uint32_t faults = tel_.flight_fault >> 16u;
+        if (faults != flight_faults_seen_ && faults != 0u) {
+            overridden_ = tel_.flight_fault & 0xFFFFu;
+        }
+        if (in.gate.fault) {
+            overridden_ = in.gate.fault;
+        } else if (tel_.vbus_v > limits_.vbus_trip_v) {
+            overridden_ = CONTROL_FAULT_VBUS_OVERVOLTAGE;
+        } else if (derate < 1.0f) {
+            overridden_ = SUPERVISOR_OVERRIDE_TEMPERATURE;
+        }
+    }
+    flight_faults_seen_ = tel_.flight_fault >> 16u;
     if (!tel_.armed && !cmd_.run && tel_.vbus_v > limits_.vbus_min_v) {
         const float start = protection_regen_start_v(tel_.vbus_v, protection_);
         if (start != regen_start_v_) {
@@ -190,17 +215,22 @@ struct supervisor_output_t Supervisor::update(
         }
     }
 
-    /* Gate driver faults latch; warnings are only reported */
+    /*
+    Gate driver faults latch; warnings are only reported. In flight the core
+    shuts the bridge down only until the fault is cleared, which is asked
+    for once it has (then at most every SUPERVISOR_GATE_CLEAR_MS).
+    */
     if (in.gate.fault) {
         if (!gate_fault_) {
             gate_fault_ = in.gate.fault;
             gate_fault_ms_ = in.now_ms;
         }
-    } else if (gate_fault_ && !cmd_.run) {
+    } else if (gate_fault_ && (!cmd_.run || flying)) {
         gate_fault_ = 0u;
     }
-    if (gate_fault_ && !cmd_.run &&
-            in.now_ms - gate_fault_ms_ >= SUPERVISOR_GATE_CLEAR_MS &&
+    const bool may_clear = flying ? tel_.state == CONTROL_FAULT :
+        !cmd_.run && in.now_ms - gate_fault_ms_ >= SUPERVISOR_GATE_CLEAR_MS;
+    if (gate_fault_ && may_clear &&
             in.now_ms - last_clear_ms_ >= SUPERVISOR_GATE_CLEAR_MS) {
         out.clear_gate_faults = true;
         last_clear_ms_ = in.now_ms;
@@ -267,6 +297,7 @@ void Supervisor::update_esc_state_(const struct supervisor_input_t& in) {
     esc_.state = tel_.state;
     esc_.armed = tel_.armed || cmd_.run;
     esc_.fault = tel_.fault;
+    esc_.overridden = overridden_;
     esc_.warning = in.gate.warning ? in.gate.warning :
                    cmd_.current_scale < 1.0f ? SUPERVISOR_WARNING_DERATED : 0u;
     esc_.i_dq_a[0] = tel_.i_dq_a[0];

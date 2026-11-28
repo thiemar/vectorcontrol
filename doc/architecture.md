@@ -108,10 +108,10 @@ an overvoltage FAULT and back to OFF). Instructions are counted in the guest:
 
 | Board | OFF | TRACK | PROBE (longest) | RUN | STOP | FAULT |
 | --- | --- | --- | --- | --- | --- | --- |
-| S2740VC | 695 | 794 | 730 (916) | 791 | 781 | 679 |
-| JC-ESC | 758 | 821 | 759 (966) | 809 | 800 | 672 |
-| miniquad | 689 | 813 | 729 (937) | 810 | 800 | 670 |
-| PX4ESC | 672 | 798 | 716 (926) | 795 | 786 | 654 |
+| S2740VC | 697 | 796 | 734 (919) | 804 | 784 | 689 |
+| JC-ESC | 765 | 824 | 763 (972) | 823 | 802 | 682 |
+| miniquad | 691 | 815 | 732 (938) | 823 | 802 | 680 |
+| PX4ESC | 674 | 801 | 719 (929) | 809 | 788 | 665 |
 
 JC-ESC's OFF runs the FOC path, since it tracks the rotor at zero current while disarmed. On the
 S2740VC an interrupt without a step (it samples at 62.5 kHz and steps every second period) is
@@ -125,13 +125,13 @@ The F446's flash sits behind the ART cache, which this model does not cover.
 
 | Board | Old interrupt | RUN | TRACK | PROBE (longest) | Duties written after |
 | --- | --- | --- | --- | --- | --- |
-| JC-ESC (31.25 kHz, a step every period) | 1195 | 1271 (1256-1308) | 1300 | 1238 (1573) | 654 cycles, 9.1 µs |
-| S2740VC (a step every 32 µs) | | 1250 (1239-1294) | 1264 | 1193 (1520) | 631 cycles, 8.8 µs |
+| JC-ESC (31.25 kHz, a step every period) | 1195 | 1283 (1269-1322) | 1304 | 1242 (1579) | 654 cycles, 9.1 µs |
+| S2740VC (a step every 32 µs) | | 1262 (1249-1306) | 1264 | 1195 (1526) | 631 cycles, 8.8 µs |
 
-At 72 MHz with a step every 32 µs (2304 cycles), the interrupt takes about 55 % of the CPU on
+At 72 MHz with a step every 32 µs (2304 cycles), the interrupt takes about 56 % of the CPU on
 the JC-ESC in RUN and TRACK, and the duties are out about 9 µs after it starts, well inside the
-deadline. The spread within a state (about 50 cycles in RUN) is the telemetry publish on one
-step in 21 and the restart of the period. The new step does more than the old one (per-phase
+deadline. The spread within a state (about 50 cycles in RUN) is the telemetry: the publish and
+the restart of the period, each on one step in a period. The new step does more than the old one (per-phase
 dead time, decoupling and back-EMF feed-forward, the stationary-frame back-EMF model and flux
 adaptation, the overcurrent trip, telemetry averages, the same work in every state). The drive
 counts overruns and the longest interrupt (`drive_overruns`, `drive_cycles_max`); read them on
@@ -148,7 +148,7 @@ which those states allow for.
 | --- | --- | --- | --- |
 | main loop | core | throttle, run, beeps, derating, external fault, tracking, park | `MotorControl::set_command` (`Mailbox`: the main loop writes the back of two buffers and flips the front; the core reads the front in place, from the start of each step) |
 | main loop | core | motor and control parameters with their revision | `MotorControl::set_params`: derived into the bank the core is not using and offered; the core takes the offer by switching a pointer, at the next arm (at once while the bridge is off) |
-| core | main loop | state, fault, speed, angle, d-q current and voltage, power, phi, identification results | `MotorControl::read_telemetry` (`WordPublisher`): every 10 ms, and within 21 steps of a state or fault change, one word per step from `finish` into the back of two buffers, then a swap; the currents, voltages and power as sums over the period with their count, divided by the main loop |
+| core | main loop | state, fault, speed, angle, d-q current and voltage, power, phi, identification results | `MotorControl::read_telemetry` (`WordPublisher`): every 10 ms, and within 22 steps of a state or fault change, one word per step from `finish` into the back of two buffers, then a swap; the currents, voltages and power as sums over the period with their count, divided by the main loop |
 | control interrupt | main loop | gate driver awake (a number per enable, 0 while off or waking) | `drive_gate_awake` |
 | CAN interrupt | main loop | received frames | the queue in `can.cpp` |
 
@@ -186,6 +186,30 @@ does not read back is reported as a fault (and written again when the fault is c
 the next wake) rather than retried in a loop at boot (review issue 18). Once the core has held its fault for `CONTROL_FAULT_HOLD_S` and the motor is
 disarmed, the supervisor asks the gate driver to clear its latched faults, at most every 100 ms.
 
+### In flight
+
+For an aircraft, `ctl_flight_override = 1` stops the limits from ever stopping the motor once it
+is flying. Takeoff is RUN locked for `ctl_takeoff_s` (1 s by default) without a break; the flight
+lasts until `run` goes false, which is a zero throttle or the command timeout. Before takeoff,
+and after the flight, every limit stops the motor as usual, so a prop blocked on the ground
+still faults. In flight:
+
+| Limit | Instead of a fault |
+| --- | --- |
+| Bus overvoltage | ignored (the core's trip is set out of reach) |
+| Phase overcurrent trip (S2740VC) | the drive switches the outputs off; the core's output for that step switches them on again |
+| Gate driver fault | the bridge shuts down (dropping EN_GATE clears a DRV8302), the supervisor clears the fault at once, and the motor starts again |
+| Stall, or a probe over its current | the motor starts again |
+| Minimum bus voltage | not checked at a restart |
+| Temperature derating | not applied |
+
+A restart is an arm without new parameters: a probe, then tracking a turning rotor for
+`CONTROL_SETTLE_S` or a forced start from rest. Each limit the override ignores goes in the
+core's telemetry (`flight_fault`: the last code and a count) and the supervisor's
+`esc_state_t.overridden`, which stays until the next arm; the node reports it as health ERROR
+with the code as `vendor_specific_status_code`. The zero throttle and the command timeout still
+stop the motor: they are commands, not limits.
+
 ## Parameters
 
 Parameter changes over DroneCAN (`param.GetSet`, by name or index) apply without a restart:
@@ -202,6 +226,7 @@ Parameter changes over DroneCAN (`param.GetSet`, by name or index) apply without
   and the parameters are saved.
 - The flux linkage the observer settles on becomes `mot_kv` at disarm, after at least a second
   of running locked; it applies from the next arm and is saved with the next save.
+- `ctl_flight_override` and `ctl_takeoff_s`: see [In flight](#in-flight).
 
 A save or erase (`param.ExecuteOpcode`) waits until the motor is disarmed and the bridge is off,
 parking a board that cannot coast, because erasing a flash page stalls the flash-resident

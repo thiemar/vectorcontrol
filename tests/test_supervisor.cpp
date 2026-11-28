@@ -35,6 +35,7 @@ struct Board {
     bool sending = false;
     int16_t raw = 0;
     int clears = 0;
+    bool clear_ends_fault = false;   // the gate driver's fault goes with a clear
     int writes_with_bridge_on = 0;
     supervisor_reply_t reply = SUPERVISOR_REPLY_NONE;
 
@@ -82,6 +83,9 @@ struct Board {
         in.beep_received = false;
         if (out.clear_gate_faults) {
             clears++;
+            if (clear_ends_fault) {
+                in.gate.fault = 0u;
+            }
         }
         if (out.write_params) {
             if (d.out.bridge == DRIVE_BRIDGE_ON || sup.telemetry().bridge_on) {
@@ -274,6 +278,48 @@ void gate_faults_latch_and_warnings_do_not()
     CHECK(b.run_until([&] { return b.running_locked(); }, 2.0));
 }
 
+// ctl_flight_override: in flight no derating, and a gate driver fault cleared at once; each
+// limit ignored is reported until the next arm
+void in_flight_gate_faults_clear_at_once_and_nothing_derates()
+{
+    Board b;
+    b.set_motor_params();
+    CHECK(b.config.set_param_value_by_name("ctl_flight_override", 1.0f));
+    CHECK(b.config.set_param_value_by_name("ctl_takeoff_s", 0.2f));
+    b.throttle(0.3f);
+    CHECK(b.run_until([&] { return b.tel().in_flight; }, 2.0));
+    CHECK(b.running_locked());
+
+    b.in.temperature_degc = 100.0f;
+    b.run(0.01);
+    CHECK(b.sup.command().current_scale == 1.0f);
+    CHECK(b.sup.esc_state().overridden == SUPERVISOR_OVERRIDE_TEMPERATURE);
+    CHECK(b.sup.esc_state().warning == 0u);
+    b.in.temperature_degc = 30.0f;
+
+    b.clear_ends_fault = true;
+    b.in.gate.fault = 0x1004u;
+    CHECK(b.run_until([&] { return b.clears > 0; }, 0.05));
+    CHECK(b.clears == 1);
+    CHECK(b.sup.esc_state().overridden == 0x1004u);
+    CHECK(b.sup.esc_state().fault == 0u);
+    CHECK(b.run_until([&] { return b.running_locked(); }, 0.5));
+    CHECK(b.tel().in_flight);
+    CHECK(b.sup.esc_state().overridden == 0x1004u);
+
+    // Landed: derating again, and the record kept until the next arm
+    b.throttle(0.0f);
+    CHECK(b.run_until([&] { return !b.tel().in_flight; }, 0.1));
+    b.in.temperature_degc = 100.0f;
+    b.run(0.01);
+    CHECK(b.sup.command().current_scale < 1.0f);
+    CHECK(b.sup.esc_state().overridden == 0x1004u);
+    b.in.temperature_degc = 30.0f;
+    b.throttle(0.3f);
+    b.run(0.01);
+    CHECK(b.sup.esc_state().overridden == 0u);
+}
+
 // The supervisor never waits on the core's telemetry, and finds a control interrupt that has
 // stopped publishing it; a flash write (which stalls everything) is not taken for one
 void a_stopped_control_interrupt_is_found()
@@ -335,5 +381,6 @@ TEST_MAIN({
     a_board_that_cannot_coast_parks_for_a_save();
     gate_faults_latch_and_warnings_do_not();
     derating_and_the_throttle_timeout();
+    in_flight_gate_faults_clear_at_once_and_nothing_derates();
     a_stopped_control_interrupt_is_found();
 })

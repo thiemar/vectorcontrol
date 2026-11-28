@@ -61,6 +61,12 @@ the board measured, and carries out what it asks for.
   warnings only set the node's health to WARNING (review issue 18). Once the
   core has been in FAULT for its hold time and is disarmed, the supervisor
   asks the gate driver to clear its latched faults, at most every 100 ms.
+- In flight (ctl_flight_override, the core's in_flight): no temperature
+  derating, and a gate driver fault is cleared as soon as the core has shut
+  the bridge down, armed or not, so the core starts the motor again. Each
+  limit the override ignores (the core's flight_fault, a gate driver fault,
+  the bus over its trip, or a temperature that would derate) is kept in
+  esc_state_t.overridden until the next arm: health ERROR on the node.
 */
 
 
@@ -110,6 +116,8 @@ struct supervisor_output_t {
 
 /* Warning codes of the supervisor's own (gate driver warnings are the board's) */
 #define SUPERVISOR_WARNING_DERATED 0x7001u   /* temperature derating in force */
+/* In flight: hot enough to derate, not derated (esc_state_t.overridden) */
+#define SUPERVISOR_OVERRIDE_TEMPERATURE 0x7002u
 
 
 /* The ESC's state, for the node's status messages */
@@ -117,6 +125,8 @@ struct esc_state_t {
     enum control_state_t state;
     bool armed;                  /* running, or about to */
     uint32_t fault;              /* 0 if none */
+    uint32_t overridden;         /* the last limit ignored in flight since the
+                                    arm, 0 if none */
     uint32_t warning;            /* 0 if none */
     float i_dq_a[2];
     float v_dq_v[2];
@@ -192,4 +202,8 @@ private:
     uint32_t gate_fault_;            /* latched */
     uint32_t gate_fault_ms_;
     uint32_t last_clear_ms_;
+
+    uint32_t overridden_;            /* esc_state_t.overridden */
+    uint32_t flight_faults_seen_;    /* the count in the core's flight_fault */
+    bool run_last_;
 };

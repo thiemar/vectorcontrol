@@ -165,11 +165,31 @@ const static struct param_t param_config_[NUM_PARAMS] = {
     /*
     1 to measure mot_rs and mot_ls the next time the motor is armed (with the
     rotor at rest; a turning rotor is refused with a fault). A successful
-    measurement writes both, sets this to 0 and saves the parameters. Last,
-    so parameters saved by earlier firmware still load (with this at 1).
+    measurement writes both, sets this to 0 and saves the parameters. After
+    the parameters of earlier firmware, so their blocks still load (with
+    this at 1); new parameters go after it the same way.
     */
     {PARAM_MOTOR_IDENTIFY, PARAM_TYPE_INT, "mot_ident",
-        1.0f, 0.0f, 1.0f}
+        1.0f, 0.0f, 1.0f},
+
+    /*
+    1 for an aircraft: once the motor has run locked for ctl_takeoff_s, no
+    limit stops it until a zero throttle or the command timeout. Bus
+    overvoltage and the phase overcurrent trip are reported and ignored; a
+    stall or a gate driver fault (cleared at once) starts the motor again
+    from a probe, below the minimum bus voltage too; there is no
+    temperature derating. Each shows in NodeStatus as health ERROR, with
+    its code, until the next arm. Applies from the next arm.
+    */
+    {PARAM_CONTROL_FLIGHT_OVERRIDE, PARAM_TYPE_INT, "ctl_flight_override",
+        0.0f, 0.0f, 1.0f},
+
+    /*
+    Takeoff for ctl_flight_override, in seconds: running locked for this
+    long without a break.
+    */
+    {PARAM_CONTROL_TAKEOFF_S, PARAM_TYPE_FLOAT, "ctl_takeoff_s",
+        1.0f, 0.1f, 60.0f}
 };
 
 
@@ -214,6 +234,8 @@ void Configuration::read_control_params(
     params.braking_frac = params_[PARAM_CONTROL_BRAKING];
     params.reverse = params_[PARAM_CONTROL_DIRECTION] != 0.0f;
     params.identify = params_[PARAM_MOTOR_IDENTIFY] != 0.0f;
+    params.flight_override = params_[PARAM_CONTROL_FLIGHT_OVERRIDE] != 0.0f;
+    params.takeoff_s = params_[PARAM_CONTROL_TAKEOFF_S];
 }
 
 

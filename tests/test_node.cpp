@@ -379,6 +379,12 @@ void node_status_reports_health_and_mode()
     CHECK(bus.rx.node_status_msg.health == UAVCAN_PROTOCOL_NODESTATUS_HEALTH_WARNING);
     CHECK(bus.rx.node_status_msg.vendor_specific_status_code == 0x4008u);
 
+    // A limit the flight override ignored: ERROR, with its code, over the warning
+    bus.state.overridden = 0x5003u;
+    for (int i = 0; i < 901; i++) bus.step();
+    CHECK(bus.rx.node_status_msg.health == UAVCAN_PROTOCOL_NODESTATUS_HEALTH_ERROR);
+    CHECK(bus.rx.node_status_msg.vendor_specific_status_code == 0x5003u);
+
     // A fault: critical, with the fault code as the vendor code, over any warning
     bus.state.fault = 0x5001u;
     bus.state.state = CONTROL_FAULT;

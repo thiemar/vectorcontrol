@@ -246,18 +246,22 @@ void EscNode::update(const struct esc_state_t& esc, uint64_t now_us) {
 
     /*
     Health: a latched fault is CRITICAL (the motor will not run until it is
-    cleared and the ESC disarmed); a gate driver warning or temperature
-    derating is WARNING. The vendor code is the fault, else the warning,
-    else the control state (motor_control.h).
+    cleared and the ESC disarmed); a limit the flight override ignored since
+    the arm is ERROR (the motor carried on); a gate driver warning or
+    temperature derating is WARNING. The vendor code is the fault, else the
+    overridden limit, else the warning, else the control state
+    (motor_control.h).
     */
     struct uavcan_protocol_NodeStatus& status = services_.info.status;
     status.health = esc.fault ? UAVCAN_PROTOCOL_NODESTATUS_HEALTH_CRITICAL :
+                    esc.overridden ? UAVCAN_PROTOCOL_NODESTATUS_HEALTH_ERROR :
                     esc.warning ? UAVCAN_PROTOCOL_NODESTATUS_HEALTH_WARNING :
                                   UAVCAN_PROTOCOL_NODESTATUS_HEALTH_OK;
     status.mode = UAVCAN_PROTOCOL_NODESTATUS_MODE_OPERATIONAL;
     status.sub_mode = 0u;
     status.vendor_specific_status_code =
         esc.fault ? (uint16_t)esc.fault :
+        esc.overridden ? (uint16_t)esc.overridden :
         esc.warning ? (uint16_t)esc.warning : (uint16_t)esc.state;
 
     /* The transport's and the services' timers have millisecond granularity */
