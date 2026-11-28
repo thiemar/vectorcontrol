@@ -18,13 +18,17 @@ Everything specific to a board is in `boards/<board>/`:
 | File | Contents |
 | --- | --- |
 | `board.cmake` | chip and CPU flags |
-| `board.h` | configuration header, force-included into every firmware source: chip and clock settings, pins, parameter flash, motor defaults, the power stage's constants (`app/include/power_stage.h`) and the protection limits |
+| `board.h` | configuration header, force-included into every firmware source: the crystal, the parameter flash, the pins, the power stage's constants (`app/include/power_stage.h`) and the protection limits |
 | `mubl/board.h`, `mubl/board.mk` | the µBL board file: DroneCAN name, board ID, hardware version, CAN pins, pins held while the bootloader runs, and the flash and RAM layout that the application's linker script (`cmake/memory.ld.S`) takes too |
 | `board.cpp` | clocks and pins, and the gate driver hooks the chip drive and main loop call (`power_stage.h`); the timer, ADC and control interrupt are the chip's (`app/chip/<chip>/drive.cpp`) |
-| `app.ld` | the application's linker script (its memory regions come from `mubl/board.h`) |
 | `drv8305_settings.h` | DRV8305 register settings (JC-ESC and miniquad), also used by the host tests |
 | `openocd.cfg`, `<board>.launch` | OpenOCD configuration and, where there was one, an Eclipse debug launch |
 | `S2740VC.html` | the S2740VC's documentation, with its ratings |
+
+The chip support is in `app/chip/`, with no RTOS or vendor library: `stm32.h` (the registers
+the firmware uses, with `<chip>/chip.h` for each family), `startup.c` (the vector table and the
+reset handler), `stm32.c` (GPIO, NVIC, SysTick and reset), `<chip>/system.c` (clocks and flash),
+and `app.ld`, the application's linker script, whose memory regions come from `mubl/board.h`.
 
 `boards/host/` holds the configuration the host tests build against. To add a board, copy the
 directory of the closest one, give it a new board ID in `mubl/board.h`, and add a configure and

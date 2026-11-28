@@ -28,13 +28,13 @@ SOFTWARE.
 #include <cmath>
 
 #if defined(__arm__)
-    #if defined(CONFIG_STM32_STM32F302)
+    #if defined(STM32F302)
         /* STM32F30X-specific CMSIS defs */
         #include "cmsis_stm32f302.h"
-    #elif defined(CONFIG_STM32_STM32F446)
+    #elif defined(STM32F446)
         /* STM32F44X-specific CMSIS defs */
         #include "cmsis_stm32f446.h"
-    #endif /* defined(CONFIG_STM32_STM32F302) */
+    #endif
 
     #include "core_cm4.h"
 #else

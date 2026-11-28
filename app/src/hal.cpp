@@ -24,8 +24,6 @@ SOFTWARE.
 #include <cstdint>
 #include <cstring>
 #include <stm32.h>
-#include <irq.h>
-#include <up_progmem.h>
 #include "hal.h"
 #include "can.h"
 #include "drive.h"
@@ -37,23 +35,18 @@ static volatile uint32_t time_ms_;
 
 
 /*
-Every fault handler ends here (app_vectors.c): the bridge off, then wait
-for the watchdog to reset the chip.
+Every fault handler ends here (app/chip/startup.c): the bridge off, then
+wait for the watchdog to reset the chip.
 */
 extern "C" void __attribute__((noreturn)) hal_fault_stop(void) {
-    irqdisable();
+    irq_disable();
     drive_emergency_off();
     while (1);
 }
 
 
-/* The arch layer's SysTick hook, unused: the vector is stm32_systick below */
-extern "C" void sched_process_timer(void) {
-}
-
-
 /*
-SysTick, at CONFIG_USEC_PER_TICK (1 ms): the clock and nothing else. It used
+SysTick, every millisecond (systick_start): the clock and nothing else. It used
 to run the gate driver's SPI polling and the ADC housekeeping as well
 (review issue 18); those are the main loop's now.
 */
@@ -68,7 +61,6 @@ uint32_t hal_time_ms(void) {
 
 
 void hal_init(uint32_t can_bitrate) {
-    up_cxxinitialize();
     board_init();
 
     /* The cycle counter, for the drive's interrupt timing */
@@ -84,18 +76,14 @@ void hal_init(uint32_t can_bitrate) {
     (void)can_init((int)can_bitrate);
 
     time_ms_ = 0u;
-    up_timer_initialize();
-    irqenable();
+    systick_start();
+    irq_enable();
 }
 
 
 void hal_unique_id(uint8_t out[16]) {
-    /* Reference manuals: unique device ID register (96 bits) */
-#if defined(CONFIG_STM32_STM32F446)
-    const uint8_t* uid = (const uint8_t*)0x1FFF7A10u;
-#else
-    const uint8_t* uid = (const uint8_t*)0x1FFFF7ACu;
-#endif
+    /* The unique device ID register (96 bits) */
+    const uint8_t* uid = (const uint8_t*)STM32_UID_BASE;
     for (size_t i = 0; i < 16u; i++) {
         out[i] = i < 12u ? uid[i] : 0u;
     }
@@ -106,13 +94,13 @@ void hal_unique_id(uint8_t out[16]) {
 Independent watchdog, reloading at 312 counts of the divided LSI clock:
 - F302: LSI about 40 kHz (30-50 kHz) / 64, so about 0.5 s (0.4-0.67 s);
 - F446: LSI about 32 kHz (17-47 kHz) / 128, so about 1.25 s (0.85-2.3 s),
-  longer because erasing the 16 KB parameter sector can take up to 0.8 s.
+  longer because erasing the 16 KB parameter sector can take up to 0.5 s.
 Once started it cannot be stopped; a system reset (which is how the
 bootloader is entered) turns it off again. It is frozen while the core is
 halted by a debugger.
 */
 void hal_watchdog_start(void) {
-#if defined(CONFIG_STM32_STM32F446)
+#if defined(STM32F446)
     const uint32_t prescaler = 5u; /* LSI / 128 */
 #else
     const uint32_t prescaler = 4u; /* LSI / 64 */
@@ -138,8 +126,7 @@ void hal_watchdog_kick(void) {
 
 void hal_restart(void) {
     drive_emergency_off();
-    up_systemreset();
-    while (1);
+    system_reset();
 }
 
 
@@ -155,11 +142,14 @@ const void* configuration_storage(void) {
 
 
 void configuration_storage_write(const void* data, size_t size) {
-    const size_t page = up_progmem_getpage((size_t)FLASH_PARAM_ADDRESS);
-
-    /* The erase stalls the main loop; give it a full watchdog period */
+    /*
+    The erase stalls the main loop; give it a full watchdog period. A write
+    that fails part of the way leaves a block whose CRC does not match,
+    which the next load rejects (configuration.cpp).
+    */
     hal_watchdog_kick();
-    up_progmem_erasepage(page);
-    up_progmem_write((size_t)FLASH_PARAM_ADDRESS, data, size);
+    if (flash_erase(FLASH_PARAM_ADDRESS)) {
+        (void)flash_write(FLASH_PARAM_ADDRESS, data, size);
+    }
     hal_watchdog_kick();
 }

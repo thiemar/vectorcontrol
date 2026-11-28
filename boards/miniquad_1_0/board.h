@@ -31,125 +31,20 @@
  *
  ****************************************************************************/
 
+
 /*
- * @file config.h
+ * @file board.h
  *
- * Board configuration, force-included into every firmware source: chip and
- * clock settings, flash layout, pins, motor defaults and protection limits
+ * Board configuration, force-included into every firmware source: the
+ * crystal, the flash layout, the pins, and the power stage's constants and
+ * limits. The pins are in app/chip/stm32.h's encoding, for gpio_config.
  */
 
 
 #pragma once
 
-/************************************************************************************
- * Global platform definitions
- ************************************************************************************/
-
-#define CONFIG_ARCH_CORTEXM4
-#define CONFIG_ARCH_FPU
-#define CONFIG_ARCH_IRQPRIO
-#define CONFIG_ARCH_CHIP_STM32F302K8
-#define CONFIG_STM32_STM32F302
-#define CONFIG_USEC_PER_TICK 1000
-#define CONFIG_IDLETHREAD_STACKSIZE 8192
-#define CONFIG_STM32_NOEXT_VECTORS
-#define CONFIG_STM32_ADC1
-#define MINIQUAD_1_0
-
-
-/************************************************************************************
- * Included Files
- ************************************************************************************/
-
-
-
-#include <stm32.h>
-
-#ifndef __ASSEMBLY__
-#include <assert.h>
-#include <string.h>
-#endif
-
-/************************************************************************************
- * Pre-processor Definitions
- ************************************************************************************/
-/* Clocking *************************************************************************/
-
-/* HSI - 8 MHz RC factory-trimmed
- * LSI - 40 KHz RC (30-60KHz, uncalibrated)
- * HSE - On-board crystal frequency is 8MHz
- * LSE - 32.768 kHz
- */
-
-#define STM32_BOARD_XTAL        8000000ul
-
-#define STM32_HSI_FREQUENCY     8000000ul
-#define STM32_LSI_FREQUENCY     40000
-#define STM32_HSE_FREQUENCY     STM32_BOARD_XTAL
-#define STM32_LSE_FREQUENCY     32768
-
-/* PLL source is HSE/1, PLL multipler is 9: PLL frequency is 8MHz (XTAL) x 9 = 72MHz */
-
-#define STM32_CFGR_PLLSRC       RCC_CFGR_PLLSRC
-#define STM32_CFGR_PLLXTPRE     0
-#define STM32_CFGR_PLLMUL       RCC_CFGR_PLLMUL_CLKx9
-#define STM32_PLL_FREQUENCY     (9*STM32_BOARD_XTAL)
-
-/* Use the PLL and set the SYSCLK source to be the PLL */
-
-#define STM32_SYSCLK_SW         RCC_CFGR_SW_PLL
-#define STM32_SYSCLK_SWS        RCC_CFGR_SWS_PLL
-#define STM32_SYSCLK_FREQUENCY  STM32_PLL_FREQUENCY
-
-/* AHB clock (HCLK) is SYSCLK (72MHz) */
-
-#define STM32_RCC_CFGR_HPRE     RCC_CFGR_HPRE_SYSCLK
-#define STM32_HCLK_FREQUENCY    STM32_PLL_FREQUENCY
-#define STM32_BOARD_HCLK        STM32_HCLK_FREQUENCY    /* same as above, to satisfy compiler */
-
-/* APB2 clock (PCLK2) is HCLK (72MHz) */
-
-#define STM32_RCC_CFGR_PPRE2    RCC_CFGR_PPRE2_HCLK
-#define STM32_PCLK2_FREQUENCY   STM32_HCLK_FREQUENCY
-
- /* Timer Frequencies, if APBx is set to 1, frequency is same to APBx
- * otherwise frequency is 2xAPBx.
- * Note: TIM1,15-17 are on APB2, others on APB1 */
-
-#define STM32_TIM18_FREQUENCY   STM32_HCLK_FREQUENCY
-#define STM32_TIM27_FREQUENCY   STM32_HCLK_FREQUENCY
-
-/* APB2 timer 1 will receive PCLK2. */
-
-#define STM32_APB2_TIM1_CLKIN   (STM32_PCLK2_FREQUENCY)
-
-/* APB1 clock (PCLK1) is HCLK/2 (36MHz) */
-
-#define STM32_RCC_CFGR_PPRE1    RCC_CFGR_PPRE1_HCLKd2
-#define STM32_PCLK1_FREQUENCY   (STM32_HCLK_FREQUENCY/2)
-
-/* APB1 timers 2-4 will be twice PCLK1 (I presume the remaining will receive PCLK1) */
-
-#define STM32_APB1_TIM2_CLKIN   (2*STM32_PCLK1_FREQUENCY)
-#define STM32_APB1_TIM3_CLKIN   (2*STM32_PCLK1_FREQUENCY)
-#define STM32_APB1_TIM4_CLKIN   (2*STM32_PCLK1_FREQUENCY)
-#define STM32_APB1_TIM5_CLKIN   (STM32_PCLK1_FREQUENCY)
-#define STM32_APB1_TIM6_CLKIN   (STM32_PCLK1_FREQUENCY)
-#define STM32_APB1_TIM7_CLKIN   (STM32_PCLK1_FREQUENCY)
-
-/* USB divider -- Divide PLL clock by 1.5 */
-
-#define STM32_CFGR_USBPRE       0
-
-/* Probes unused */
-#define PROBE_INIT(mask)
-#define PROBE(n,s)
-#define PROBE_MARK(n)
-
-
-/****************************************************************************
- * Pre-processor Definitions
- ****************************************************************************/
+/* The 8 MHz crystal (app/chip/<chip>/system.c) */
+#define BOARD_HSE_HZ 8000000u
 
 /*
 Flash (64 KiB in 2 KiB pages): the µBL bootloader, the application and the
@@ -157,21 +52,9 @@ parameters. The bootloader and application regions are set in
 boards/<board>/mubl/board.h; the parameters are the top 4 KiB, which the
 bootloader never writes.
 */
-#define FLASH_BASE              STM32_FLASH_BASE
-#define FLASH_NUMBER_PAGES      32
-#define FLASH_PAGE_SIZE         STM32_FLASH_PAGESIZE
-#define FLASH_SIZE              (FLASH_NUMBER_PAGES*FLASH_PAGE_SIZE)
-
 #define FLASH_PARAM_ADDRESS 0x0800F000
-#define FLASH_PARAM_LENGTH  (2 * FLASH_PAGE_SIZE)
 
-
-/* High-resolution timer
- */
-#define HRT_TIMER               1       /* use timer1 for the HRT */
-#define HRT_TIMER_CHANNEL       1       /* use capture/compare channel */
-
-/* CAN ***************************************************************************
+/* Pins ***************************************************************************
  *
  *   GPIO      Function                             MPU        Board
  *                                                  Pin #      Name
@@ -193,21 +76,24 @@ bootloader never writes.
  *   PB[7]     PB07                                 30         EN_GATE
  */
 
-#define GPIO_PWMA_ENABLED GPIO_TIM1_CH1OUT_2
-#define GPIO_PWMB_ENABLED GPIO_TIM1_CH2OUT_2
-#define GPIO_PWMC_ENABLED GPIO_TIM1_CH3OUT_2
+#define GPIO_CAN_RX (GPIO_AF(9) | GPIO_SPEED_MEDIUM | GPIO_PORTA | GPIO_PIN(11))
+/* CAN TX open drain on this board, as µBL drives it (mubl/board.h) */
+#define GPIO_CAN_TX (GPIO_AF(9) | GPIO_SPEED_MEDIUM | GPIO_OPENDRAIN | GPIO_PORTA | GPIO_PIN(12))
 
-#define GPIO_ADC1_CH1 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN0)
-#define GPIO_ADC1_CH2 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN1)
-#define GPIO_ADC1_CH3 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN2)
-#define GPIO_ADC1_CH4 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN3)
+#define GPIO_PWMA (GPIO_AF(6) | GPIO_SPEED_HIGH | GPIO_PORTA | GPIO_PIN(8))
+#define GPIO_PWMB (GPIO_AF(6) | GPIO_SPEED_HIGH | GPIO_PORTA | GPIO_PIN(9))
+#define GPIO_PWMC (GPIO_AF(6) | GPIO_SPEED_HIGH | GPIO_PORTA | GPIO_PIN(10))
 
-#define GPIO_DRV_CS (GPIO_OUTPUT | GPIO_PUSHPULL | \
-                     GPIO_PORTB | GPIO_PIN0 | GPIO_OUTPUT_SET)
-#define GPIO_EN_GATE (GPIO_OUTPUT | GPIO_PUSHPULL | \
-                     GPIO_PORTB | GPIO_PIN7 | GPIO_OUTPUT_CLEAR)
+#define GPIO_ADC1_CH1 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN(0))
+#define GPIO_ADC1_CH2 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN(1))
+#define GPIO_ADC1_CH3 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN(2))
+#define GPIO_ADC1_CH4 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN(3))
 
-#define GPIO_CAN_TX_2_OPENDRAIN (GPIO_ALT|GPIO_AF9|GPIO_SPEED_25MHz|GPIO_OPENDRAIN|GPIO_PORTA|GPIO_PIN12)
+#define GPIO_SPI3_SCK (GPIO_AF(6) | GPIO_PORTB | GPIO_PIN(3))
+#define GPIO_SPI3_MISO (GPIO_AF(6) | GPIO_PORTB | GPIO_PIN(4))
+#define GPIO_SPI3_MOSI (GPIO_AF(6) | GPIO_PORTB | GPIO_PIN(5))
+#define GPIO_DRV_CS (GPIO_OUTPUT | GPIO_OUTPUT_SET | GPIO_PORTB | GPIO_PIN(0))
+#define GPIO_EN_GATE (GPIO_OUTPUT | GPIO_PORTB | GPIO_PIN(7))
 
 /************************************************************************************
  * Power stage (app/include/power_stage.h)

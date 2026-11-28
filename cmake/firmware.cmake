@@ -28,13 +28,14 @@ if(NOT VC_GIT_SHORT MATCHES "^[0-9a-fA-F]+$")
     set(VC_GIT_SHORT ffffffff)
 endif()
 
-# The board directory holds everything board-specific: board.h (the configuration header,
-# with the power stage's constants), board.cpp (board_init and the gate driver hooks,
-# app/include/power_stage.h), app.ld (the application's linker script), mubl/ (the µBL board
-# file), and the board's debug files. app/chip/<chip>/ holds the chip's drive (TIM1, ADC and
-# the control interrupt, app/include/drive.h).
+# The board directory holds everything board-specific: board.h (the configuration header:
+# crystal, parameter flash, pins and the power stage's constants), board.cpp (board_init and
+# the gate driver hooks, app/include/power_stage.h), mubl/ (the µBL board file), and the
+# board's debug files. app/chip/ holds the chip support (stm32.h, start-up, GPIO, NVIC,
+# SysTick) and the application's linker script; app/chip/<chip>/ the family's registers,
+# clocks and flash, and its drive (TIM1, ADC and the control interrupt, app/include/drive.h).
 set(VC_CONFIG_HEADER "${VC_BOARD_DIR}/board.h")
-set(VC_APP_LINKER_SCRIPT "${VC_BOARD_DIR}/app.ld")
+set(VC_APP_LINKER_SCRIPT "${VC_ROOT}/app/chip/app.ld")
 set(VC_MUBL_DIR "${VC_ROOT}/third_party/mubl")
 set(VC_MUBL_BOARD_DIR "${VC_BOARD_DIR}/mubl")
 
@@ -57,12 +58,13 @@ foreach(_name MUBL_BOARD_NAME MUBL_BOARD_ID MUBL_HW_VERSION_MAJOR MUBL_HW_VERSIO
     endif()
 endforeach()
 
-set(VC_ARCH_INCLUDES "${VC_ROOT}/arch/include" "${VC_ROOT}/arch/src" "${VC_ROOT}/arch/src/chip")
+# The chip, as a definition (STM32F302, STM32F446) for the few places that differ by family
+string(TOUPPER "${VC_CHIP}" VC_CHIP_DEFINE)
 
-# Flags shared by every firmware object. The board configuration header is force-included,
-# as the makefile did, because the NuttX-derived arch layer reads CONFIG_* from it.
+# Flags shared by every firmware object. The board configuration header is force-included:
+# its constants are the board's selection for the whole firmware.
 set(VC_FW_FLAGS ${VC_CPU_FLAGS} -fno-common -fmessage-length=0 -ffunction-sections -fdata-sections
-    -include "${VC_CONFIG_HEADER}")
+    -D${VC_CHIP_DEFINE} -include "${VC_CONFIG_HEADER}")
 # CMSIS 4 headers use "register", which C++17 deprecates.
 set(VC_FW_CXX_FLAGS -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -Wno-register)
 # -Os, and -O2 for the control interrupt's path (the core and the chip drive). No -ffast-math:
@@ -80,31 +82,16 @@ set(VC_APP_DEFINES
     NO_RELOC=0
 )
 
-# NuttX-derived startup, clock, GPIO, flash and interrupt code.
-set(VC_ARCH_SOURCES
-    arch/src/stm32_vectors.S
-    arch/src/stm32_start.c
-    arch/src/up_systemreset.c
-    arch/src/stm32_flash.c
-    arch/src/up_modifyreg32.c
-    arch/src/stm32_rcc.c
-    arch/src/stm32_irq.c
-    arch/src/stm32_gpio.c
-    arch/src/stm32_timerisr.c
-    arch/src/irq_attach.c
-    arch/src/irq_dispatch.c
-    arch/src/irq_initialize.c
-    arch/src/irq_unexpectedisr.c
-    arch/src/up_doirq.c
-    arch/src/up_cxxinitialize.c
-    arch/src/up_fpu.S
-    arch/src/libc.c
+# The chip support: vector table and reset handler, GPIO, NVIC, SysTick and reset, and the
+# family's clocks and flash (app/chip/stm32.h).
+set(VC_CHIP_SOURCES
+    app/chip/startup.c
+    app/chip/stm32.c
+    app/chip/${VC_CHIP}/system.c
 )
-set_source_files_properties(arch/src/stm32_vectors.S arch/src/up_fpu.S
-                            PROPERTIES COMPILE_DEFINITIONS __ASSEMBLY__)
+set_source_files_properties(${VC_CHIP_SOURCES} PROPERTIES COMPILE_OPTIONS "${VC_WARNINGS}")
 
 function(vc_firmware_target target opt)
-    target_include_directories(${target} PRIVATE ${VC_ARCH_INCLUDES})
     target_compile_options(${target} PRIVATE ${VC_FW_FLAGS} ${opt}
                            $<$<COMPILE_LANGUAGE:CXX>:${VC_FW_CXX_FLAGS}>)
 endfunction()
@@ -129,7 +116,7 @@ target_link_libraries(vc_core PUBLIC vc_dronecan)
 target_compile_options(vc_core PRIVATE -Wall -Wdouble-promotion)
 
 # The application's flash and RAM regions, from the µBL board file (cmake/memory.ld.S, included
-# by boards/<board>/app.ld).
+# by app/chip/app.ld).
 set(VC_MEMORY_LD "${CMAKE_BINARY_DIR}/memory.ld")
 add_custom_command(OUTPUT ${VC_MEMORY_LD}
     COMMAND ${CMAKE_C_COMPILER} -E -P -x c -I${VC_MUBL_BOARD_DIR} -I${VC_MUBL_DIR}/src
@@ -143,12 +130,11 @@ add_custom_target(vc_memory_ld DEPENDS ${VC_MEMORY_LD})
 # board.cmake: the DRV8305's SPI on the boards that have one)
 set(VC_CHIP_DIR "${VC_ROOT}/app/chip/${VC_CHIP}")
 add_executable(app
-    ${VC_ARCH_SOURCES}
+    ${VC_CHIP_SOURCES}
     app/chip/${VC_CHIP}/drive.cpp
     ${VC_BOARD_SOURCES}
     boards/${VECTORCONTROL_BOARD}/board.cpp
     app/src/_cxx.cpp
-    app/src/app_vectors.c
     app/src/boot.cpp
     app/src/can.cpp
     app/src/hal.cpp

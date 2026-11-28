@@ -21,8 +21,8 @@ include("${VC_BOARD_DIR}/board.cmake")
 set(VC_SW_VERSION_MAJOR ${PROJECT_VERSION_MAJOR})
 set(VC_SW_VERSION_MINOR ${PROJECT_VERSION_MINOR})
 
-# Warnings for the portable code and the host tests. The vendored NuttX arch layer, the
-# generated DroneCAN code and the board HALs keep the warning level they were written for.
+# Warnings for the portable code, the chip support and the host tests. The generated DroneCAN
+# code and the board HALs keep the warning level they were written for.
 set(VC_WARNINGS -Wall -Wextra -Wshadow -Wdouble-promotion)
 set(VC_HOST_SANITIZERS -fsanitize=address,undefined -fno-omit-frame-pointer)
 

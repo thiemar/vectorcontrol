@@ -31,7 +31,7 @@ gives a bad reading, which the caller reports, rather than a hang.
 */
 static uint16_t drv8305_spi_frame_(uint16_t frame) {
     putreg32(getreg32(STM32_SPI3_CR1) | SPI_CR1_SPE, STM32_SPI3_CR1);
-    stm32_gpiowrite(GPIO_DRV_CS, false);
+    gpio_write(GPIO_DRV_CS, false);
 
     /* CS setup before the first clock edge (50 ns minimum) */
     for (volatile uint32_t x = 8u; x != 0u; x--);
@@ -46,7 +46,7 @@ static uint16_t drv8305_spi_frame_(uint16_t frame) {
     const uint16_t result = n ? uint16_t(getreg32(STM32_SPI3_DR)) : 0xFFFFu;
 
     putreg32(getreg32(STM32_SPI3_CR1) & ~SPI_CR1_SPE, STM32_SPI3_CR1);
-    stm32_gpiowrite(GPIO_DRV_CS, true);
+    gpio_write(GPIO_DRV_CS, true);
     return result;
 }
 
@@ -57,10 +57,10 @@ latched on the falling edge (CPHA = 1), at most 10 MHz: PCLK1 / 4 = 9 MHz.
 16-bit frames, RXNE at 16 bits.
 */
 void drv8305_spi_init(void) {
-    stm32_gpiowrite(GPIO_DRV_CS, true);
-    putreg32(SPI_CR1_FPCLCKd4 | SPI_CR1_MSTR | SPI_CR1_CPHA | SPI_CR1_SSM |
+    gpio_write(GPIO_DRV_CS, true);
+    putreg32(SPI_CR1_BR_PCLKd4 | SPI_CR1_MSTR | SPI_CR1_CPHA | SPI_CR1_SSM |
              SPI_CR1_SSI, STM32_SPI3_CR1);
-    putreg32(SPI_CR2_FRXTH | SPI_CR1_DS_16BIT, STM32_SPI3_CR2);
+    putreg32(SPI_CR2_FRXTH | SPI_CR2_DS_16BIT, STM32_SPI3_CR2);
 }
 
 

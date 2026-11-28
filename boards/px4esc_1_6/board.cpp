@@ -29,7 +29,6 @@ nOCTW (overcurrent or overtemperature warning).
 
 #include <cstdint>
 #include <stm32.h>
-#include <stm32_dac.h>
 #include "drive.h"
 #include "power_stage.h"
 
@@ -118,39 +117,39 @@ void board_init(void) {
              STM32_RCC_APB1RSTR);
     putreg32(getreg32(STM32_RCC_APB1RSTR) & ~RCC_APB1RSTR_CAN1RST,
              STM32_RCC_APB1RSTR);
-    stm32_configgpio(GPIO_CAN1_RX_2);
-    stm32_configgpio(GPIO_CAN1_TX_2);
+    gpio_config(GPIO_CAN1_RX);
+    gpio_config(GPIO_CAN1_TX);
 
     /*
     TIM1's high and low outputs: not driven until the drive sets MOE, so the
     DRV8302's inputs are pulled low (every FET off)
     */
-    stm32_configgpio(GPIO_TIM1_CH1OUT_1);
-    stm32_configgpio(GPIO_TIM1_CH2OUT_1);
-    stm32_configgpio(GPIO_TIM1_CH3OUT_1);
-    stm32_configgpio(GPIO_TIM1_CH1N_1 | GPIO_SPEED_50MHz | GPIO_PUSHPULL);
-    stm32_configgpio(GPIO_TIM1_CH2N_1 | GPIO_SPEED_50MHz | GPIO_PUSHPULL);
-    stm32_configgpio(GPIO_TIM1_CH3N_1 | GPIO_SPEED_50MHz | GPIO_PUSHPULL);
+    gpio_config(GPIO_TIM1_CH1);
+    gpio_config(GPIO_TIM1_CH2);
+    gpio_config(GPIO_TIM1_CH3);
+    gpio_config(GPIO_TIM1_CH1N);
+    gpio_config(GPIO_TIM1_CH2N);
+    gpio_config(GPIO_TIM1_CH3N);
 
     /* Shunts A (PC3) and B (PC2), and the bus voltage (PC1) */
-    stm32_configgpio(GPIO_ADC1_IN13);
-    stm32_configgpio(GPIO_ADC2_IN12);
-    stm32_configgpio(GPIO_ADC3_IN11);
+    gpio_config(GPIO_ADC1_IN13);
+    gpio_config(GPIO_ADC2_IN12);
+    gpio_config(GPIO_ADC3_IN11);
 
-    stm32_configgpio(GPIO_PWRGD);
-    stm32_configgpio(GPIO_OCTW);
-    stm32_configgpio(GPIO_FAULT);
+    gpio_config(GPIO_PWRGD);
+    gpio_config(GPIO_OCTW);
+    gpio_config(GPIO_FAULT);
 
     /*
     EN_GATE low until the drive enables it; the amplifiers at 10 V/V (GAIN
     low), not shorted for calibration (DC_CAL low)
     */
-    stm32_configgpio(GPIO_EN_GATE);
-    stm32_configgpio(GPIO_DC_CAL);
-    stm32_configgpio(GPIO_GAIN);
+    gpio_config(GPIO_EN_GATE);
+    gpio_config(GPIO_DC_CAL);
+    gpio_config(GPIO_GAIN);
 
     /* OC_ADJ: the DRV8302's VDS overcurrent threshold */
-    stm32_configgpio(GPIO_OC_ADJ);
+    gpio_config(GPIO_OC_ADJ);
     putreg32(DAC_CR_EN1, STM32_DAC_CR);
     putreg32(uint32_t(BOARD_OC_ADJ_V / BOARD_ADC_VREF_V * 4096.0f + 0.5f),
              STM32_DAC_DHR12R1);
@@ -163,7 +162,7 @@ void board_gate_init(void) {
 
 
 void board_gate_enable(bool on) {
-    stm32_gpiowrite(GPIO_EN_GATE, on);
+    gpio_write(GPIO_EN_GATE, on);
 }
 
 
@@ -172,8 +171,8 @@ void board_gate_poll(struct gate_status_t& out) {
     const uint32_t awake = drive_gate_awake();
     out.warning = 0u;
     if (awake) {
-        const bool fault = !stm32_gpioread(GPIO_FAULT);
-        const bool warning = !stm32_gpioread(GPIO_OCTW);
+        const bool fault = !gpio_read(GPIO_FAULT);
+        const bool warning = !gpio_read(GPIO_OCTW);
         if (drive_gate_awake() == awake) {
             if (fault && !fault_) {
                 fault_ = BOARD_FAULT_DRV8302;

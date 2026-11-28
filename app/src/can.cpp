@@ -36,7 +36,6 @@
 
 #include <cstring>
 #include <stm32.h>
-#include <irq.h>
 #include "can.h"
 
 
@@ -50,22 +49,22 @@
 #define CAN_1MBAUD_SJW 0
 #define CAN_1MBAUD_BS1 6u
 #define CAN_1MBAUD_BS2 0
-#define CAN_1MBAUD_PRESCALER (STM32_PCLK1_FREQUENCY/1000000/QUANTA)
+#define CAN_1MBAUD_PRESCALER (STM32_PCLK1_HZ/1000000/QUANTA)
 
 #define CAN_500KBAUD_SJW 0
 #define CAN_500KBAUD_BS1 6u
 #define CAN_500KBAUD_BS2 0
-#define CAN_500KBAUD_PRESCALER (STM32_PCLK1_FREQUENCY/500000/QUANTA)
+#define CAN_500KBAUD_PRESCALER (STM32_PCLK1_HZ/500000/QUANTA)
 
 #define CAN_250KBAUD_SJW 0
 #define CAN_250KBAUD_BS1 6u
 #define CAN_250KBAUD_BS2 0
-#define CAN_250KBAUD_PRESCALER (STM32_PCLK1_FREQUENCY/250000/QUANTA)
+#define CAN_250KBAUD_PRESCALER (STM32_PCLK1_HZ/250000/QUANTA)
 
 #define CAN_125KBAUD_SJW 0
 #define CAN_125KBAUD_BS1 6u
 #define CAN_125KBAUD_BS2 0
-#define CAN_125KBAUD_PRESCALER (STM32_PCLK1_FREQUENCY/125000/QUANTA)
+#define CAN_125KBAUD_PRESCALER (STM32_PCLK1_HZ/125000/QUANTA)
 
 #define CAN_BTR_LBK_SHIFT 30
 #define CAN_TSR_RQCP_SHFTS    8
@@ -162,10 +161,10 @@ int can_init(int freq)
     /* Received frames by interrupt, below the control interrupt's priority */
     rx_head_ = rx_tail_ = rx_dropped_ = 0u;
     putreg32(CAN_IER_FMPIE0 | CAN_IER_FMPIE1, STM32_CAN1_IER);
-    up_prioritize_irq(STM32_IRQ_CAN1RX0, NVIC_SYSH_PRIORITY_DEFAULT);
-    up_prioritize_irq(STM32_IRQ_CAN1RX1, NVIC_SYSH_PRIORITY_DEFAULT);
-    up_enable_irq(STM32_IRQ_CAN1RX0);
-    up_enable_irq(STM32_IRQ_CAN1RX1);
+    nvic_priority(STM32_IRQ_CAN1RX0, NVIC_PRIORITY_DEFAULT);
+    nvic_priority(STM32_IRQ_CAN1RX1, NVIC_PRIORITY_DEFAULT);
+    nvic_enable(STM32_IRQ_CAN1RX0);
+    nvic_enable(STM32_IRQ_CAN1RX1);
     return 0;
 }
 

@@ -57,27 +57,27 @@ void board_init(void) {
              STM32_RCC_APB1RSTR);
     putreg32(getreg32(STM32_RCC_APB1RSTR) & ~RCC_APB1RSTR_CAN1RST,
              STM32_RCC_APB1RSTR);
-    stm32_configgpio(GPIO_CAN_RX_2);
-    stm32_configgpio(GPIO_CAN_TX_2);
+    gpio_config(GPIO_CAN_RX);
+    gpio_config(GPIO_CAN_TX);
 
     /* SPI3 to the DRV8305; the Hall sensor interface is not used */
-    stm32_configgpio(GPIO_SPI3_SCK_1);
-    stm32_configgpio(GPIO_SPI3_MISO_1);
-    stm32_configgpio(GPIO_SPI3_MOSI_1);
-    stm32_configgpio(GPIO_HALL_CS);
-    stm32_configgpio(GPIO_DRV_CS);
+    gpio_config(GPIO_SPI3_SCK);
+    gpio_config(GPIO_SPI3_MISO);
+    gpio_config(GPIO_SPI3_MOSI);
+    gpio_config(GPIO_HALL_CS);
+    gpio_config(GPIO_DRV_CS);
     drv8305_spi_init();
 
     /* TIM1's outputs: not driven until the drive sets MOE */
-    stm32_configgpio(GPIO_PWMA_ENABLED);
-    stm32_configgpio(GPIO_PWMB_ENABLED);
-    stm32_configgpio(GPIO_PWMC_ENABLED);
+    gpio_config(GPIO_PWMA);
+    gpio_config(GPIO_PWMB);
+    gpio_config(GPIO_PWMC);
 
     /* Shunts A, B, C and the bus voltage (the phase voltages are not used) */
-    stm32_configgpio(GPIO_ADC1_CH1);
-    stm32_configgpio(GPIO_ADC1_CH2);
-    stm32_configgpio(GPIO_ADC1_CH3);
-    stm32_configgpio(GPIO_ADC1_CH4);
+    gpio_config(GPIO_ADC1_CH1);
+    gpio_config(GPIO_ADC1_CH2);
+    gpio_config(GPIO_ADC1_CH3);
+    gpio_config(GPIO_ADC1_CH4);
 }
 
 

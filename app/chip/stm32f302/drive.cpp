@@ -49,8 +49,6 @@ sequence interrupts and restarts when it has to.
 #include <cstdint>
 #include <algorithm>
 #include <stm32.h>
-#include <stm32f30xxx_adc.h>
-#include <irq.h>
 #include "hal.h"
 #include "drive.h"
 #include "drive_board.h"
@@ -300,7 +298,7 @@ extern "C" void stm32_adc12(void) {
 
 static void drive_delay_us_(uint32_t us) {
     const uint32_t start = hal_cycles();
-    while (hal_cycles() - start < us * (STM32_HCLK_FREQUENCY / 1000000u));
+    while (hal_cycles() - start < us * (STM32_HCLK_HZ / 1000000u));
 }
 
 
@@ -482,8 +480,8 @@ void drive_start(MotorControl& core) {
              ADC_JSQR_JEXTEN_RISING, STM32_ADC1_JSQR);
     putreg32(ADC_INT_JEOS, STM32_ADC1_ISR);
     putreg32(ADC_INT_JEOS, STM32_ADC1_IER);
-    up_prioritize_irq(STM32_IRQ_ADC12, NVIC_SYSH_PRIORITY_MAX);
-    up_enable_irq(STM32_IRQ_ADC12);
+    nvic_priority(STM32_IRQ_ADC12, NVIC_PRIORITY_HIGHEST);
+    nvic_enable(STM32_IRQ_ADC12);
     putreg32(~ATIM_SR_UIF, STM32_TIM1_SR);
     putreg32(getreg32(STM32_ADC1_CR) | ADC_CR_JADSTART, STM32_ADC1_CR);
 }

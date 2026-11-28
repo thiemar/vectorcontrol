@@ -15,7 +15,8 @@ flash or the gate driver's SPI runs in the main loop. They share state only thro
 | DroneCAN node | `node.h`/`node.cpp`, `app/dronecan/` (generated) | none |
 | Gate driver policy | `drv8305.h`/`drv8305.cpp`: the DRV8305's registers and `Drv8305Gate` (configure, poll, clear) over a read/write function pair | none |
 | Chip drive | `app/chip/<chip>/drive.cpp` (STM32F302, STM32F446) and `app/chip/drive_board.h` (shared by both): TIM1, the ADC, the control interrupt, the bridge and gate wake state | TIM1, ADC |
-| Board | `boards/<board>/board.h` (constants: pins, clocks, ratings, timing), `boards/<board>/board.cpp` (clocks and pins, and the gate driver hooks of `power_stage.h`) | GPIO, DAC, SPI |
+| Board | `boards/<board>/board.h` (constants: crystal, pins, ratings, timing), `boards/<board>/board.cpp` (clocks and pins, and the gate driver hooks of `power_stage.h`) | GPIO, DAC, SPI |
+| Chip support | `app/chip/stm32.h` with `app/chip/<chip>/chip.h` (register addresses and bits), `app/chip/startup.c` (vector table, reset handler), `app/chip/stm32.c` (GPIO, NVIC, SysTick, reset), `app/chip/<chip>/system.c` (clocks, flash erase and write), `app/chip/app.ld` | clocks, flash, GPIO, NVIC, SysTick |
 | System services | `hal.h`/`hal.cpp` (clock, cycle counter, watchdog, unique ID, parameter flash, fault stop), `can.h`/`can.cpp` (bxCAN, receive queue filled by interrupt), `boot.h`/`boot.cpp` (the µBL handoff) | the rest |
 | Start-up and main loop | `app/src/main.cpp` | none directly |
 
@@ -162,8 +163,8 @@ the CPU, no copy ever finished, the main loop stopped kicking the watchdog, and 
 it started to run. Now the supervisor copies the telemetry only when a new one is out, keeps its
 last good copy if a swap lands in the copy, and if none comes for 50 ms (outside a flash write)
 takes the control interrupt for stopped, switches the bridge off and lets the watchdog reset the
-MCU. `memcpy` and `memset` go a word at a time (`app/src/memory.c`; the NuttX layer's went a
-byte at a time).
+MCU. `memcpy` and `memset` go a word at a time (`app/src/memory.c`; newlib-nano's go a byte
+at a time).
 
 A flash write waits for a telemetry that echoes the serial of the command that asked the core to
 park, with the bridge off, and the park holds through the update that orders the write.

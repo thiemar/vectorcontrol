@@ -26,10 +26,10 @@ SOFTWARE.
 
 
 /*
-memcpy and memset for the firmware, in place of the byte loops the NuttX
-layer had (arch/src/libc.c): a word at a time when the pointers are aligned,
-four words to a loop. The main loop copies the core's telemetry and every CAN frame
-with these, and -Os turns the larger struct copies into calls to them.
+memcpy and memset for the firmware, in place of newlib-nano's byte loops:
+a word at a time when the pointers are aligned, four words to a loop. The
+main loop copies the core's telemetry and every CAN frame with these, and
+-Os turns the larger struct copies into calls to them.
 Built with -fno-tree-loop-distribute-patterns (firmware.cmake), so that the
 compiler does not turn their loops back into calls to themselves.
 */

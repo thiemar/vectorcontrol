@@ -46,8 +46,6 @@ starts and reads.
 #include <cstdint>
 #include <algorithm>
 #include <stm32.h>
-#include <stm32_adc.h>
-#include <irq.h>
 #include "hal.h"
 #include "drive.h"
 #include "drive_board.h"
@@ -58,10 +56,10 @@ starts and reads.
 static_assert(BOARD_CONTROL_DIV == 1u || BOARD_CONTROL_DIV == 2u,
               "one or two PWM periods per control period");
 
-#define DRIVE_TIM_CLK_HZ STM32_APB2_TIM1_CLKIN   /* 180 MHz: dead time */
+#define DRIVE_TIM_CLK_HZ STM32_TIM1_HZ   /* 180 MHz: dead time */
 #define DRIVE_TIM_PSC 4u
 #define DRIVE_TIM_HZ (DRIVE_TIM_CLK_HZ / DRIVE_TIM_PSC)   /* counter: 45 MHz */
-#define DRIVE_ADC_HZ (STM32_PCLK2_FREQUENCY / 4u)         /* 22.5 MHz */
+#define DRIVE_ADC_HZ (STM32_PCLK2_HZ / 4u)         /* 22.5 MHz */
 #define DRIVE_ADC_TEMP_CHANNEL 18u
 
 static constexpr uint32_t kPeriodTicks = DRIVE_TIM_HZ / BOARD_PWM_FREQUENCY_HZ;
@@ -261,7 +259,7 @@ extern "C" void stm32_adc(void) {
 
 static void drive_delay_us_(uint32_t us) {
     const uint32_t start = hal_cycles();
-    while (hal_cycles() - start < us * (STM32_HCLK_FREQUENCY / 1000000u));
+    while (hal_cycles() - start < us * (STM32_HCLK_HZ / 1000000u));
 }
 
 
@@ -425,8 +423,8 @@ void drive_start(MotorControl& core) {
 
     /* Hardware triggers from TIM1 OC4 from now on, the interrupt at each */
     putreg32(getreg32(STM32_ADC1_CR1) | ADC_CR1_JEOCIE, STM32_ADC1_CR1);
-    up_prioritize_irq(STM32_IRQ_ADC, NVIC_SYSH_PRIORITY_MAX);
-    up_enable_irq(STM32_IRQ_ADC);
+    nvic_priority(STM32_IRQ_ADC, NVIC_PRIORITY_HIGHEST);
+    nvic_enable(STM32_IRQ_ADC);
     putreg32(~ATIM_SR_UIF, STM32_TIM1_SR);
     putreg32(getreg32(STM32_ADC1_CR2) | ADC_CR2_JEXTEN_RISING, STM32_ADC1_CR2);
 }

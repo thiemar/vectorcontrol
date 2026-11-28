@@ -29,7 +29,6 @@ the hooks do nothing; the phase overcurrent trip is the drive's
 
 #include <cstdint>
 #include <stm32.h>
-#include <stm32_dac.h>
 #include "power_stage.h"
 
 /*
@@ -83,26 +82,26 @@ void board_init(void) {
              STM32_RCC_APB1RSTR);
     putreg32(getreg32(STM32_RCC_APB1RSTR) & ~RCC_APB1RSTR_CAN1RST,
              STM32_RCC_APB1RSTR);
-    stm32_configgpio(GPIO_CAN_RX_2);
-    stm32_configgpio(GPIO_CAN_TX_2);
-    stm32_configgpio(GPIO_CAN_SILENT);
+    gpio_config(GPIO_CAN_RX);
+    gpio_config(GPIO_CAN_TX);
+    gpio_config(GPIO_CAN_SILENT);
 
     /*
     TIM1's outputs: not driven until the drive sets MOE, so the gate
     driver inputs float (every switch off) as they did as inputs
     */
-    stm32_configgpio(GPIO_PWMA_ENABLED);
-    stm32_configgpio(GPIO_PWMB_ENABLED);
-    stm32_configgpio(GPIO_PWMC_ENABLED);
+    gpio_config(GPIO_PWMA);
+    gpio_config(GPIO_PWMB);
+    gpio_config(GPIO_PWMC);
 
-    stm32_configgpio(GPIO_ADC1_CH1);
-    stm32_configgpio(GPIO_ADC1_CH2);
-    stm32_configgpio(GPIO_ADC1_CH3);
-    stm32_configgpio(GPIO_ADC1_CH4);
+    gpio_config(GPIO_ADC1_CH1);
+    gpio_config(GPIO_ADC1_CH2);
+    gpio_config(GPIO_ADC1_CH3);
+    gpio_config(GPIO_ADC1_CH4);
 
     /* The shunt amplifiers' reference: DAC1 at mid-scale (1.65 V) */
-    stm32_configgpio(GPIO_DAC1_OUT);
-    putreg32(DAC_CR_EN, STM32_DAC_CR);
+    gpio_config(GPIO_DAC1_OUT);
+    putreg32(DAC_CR_EN1, STM32_DAC_CR);
     putreg32(0x800u, STM32_DAC_DHR12R1);
 }
 
