@@ -24,7 +24,6 @@ SOFTWARE.
 
 #include "drv8305.h"
 
-
 /*
 Thiemar miniquad 1.0: drive strength 70/80 mA for 220 ns; 3-input PWM, 52 ns
 dead time, 1.75 us VDS blanking and deglitch; current sense lines clamped to
@@ -39,5 +38,4 @@ inline constexpr struct drv8305_settings_t drv8305_miniquad_1_0_settings = {
     DRV8305_SNS_CLAMP_EN,
     DRV8305_CS_BLANK_0ns | DRV8305_GAIN_CS3_20VpV | DRV8305_GAIN_CS2_20VpV |
         DRV8305_GAIN_CS1_20VpV,
-    DRV8305_VDS_THRES_511mV | DRV8305_VDS_MODE_SHDN
-};
+    DRV8305_VDS_THRES_511mV | DRV8305_VDS_MODE_SHDN};

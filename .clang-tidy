@@ -1,0 +1,20 @@
+---
+# clang-tidy's bug-finding, performance and static-analyser groups, as errors.
+# Matches sfwa/ukf, sfwa/nmpc, and thiemar/mucore.
+#
+# Disabled checks:
+#   bugprone-easily-swappable-parameters: motor control / HAL / DroneCAN
+#     functions legitimately take adjacent floats or integers.
+#   performance-enum-size: protocol / hardware enums choose their underlying
+#     type explicitly where needed.
+#   clang-analyzer-optin.*: opt-in analyser checks, outside the default set.
+Checks: >
+  -*,
+  bugprone-*,
+  performance-*,
+  clang-analyzer-*,
+  -bugprone-easily-swappable-parameters,
+  -performance-enum-size,
+  -clang-analyzer-optin.*
+WarningsAsErrors: '*'
+HeaderFilterRegex: '.*/(app/(include|chip|src)|tests|boards)/.*'

@@ -21,73 +21,97 @@ SOFTWARE.
 */
 
 /*
-Thiemar miniquad 1.0: board_init and the gate driver hooks (power_stage.h).
-A DRV8305 on SPI3 in 3-input mode with EN_GATE on PB7: with MOE off its
-INHx inputs read low, which holds the low sides on, so the bridge coasts
-only with EN_GATE low (BOARD_GATE_OFF_TO_COAST). The DRV8305 is configured
-again after each wake (drv8305.h).
+Thiemar miniquad 1.0 (STM32F302K8): board_init, CAN/flash objects, and gate
+driver hooks (power_stage.h). DRV8305 on SPI3 in 3-input mode with EN_GATE on
+PB7 (BOARD_GATE_OFF_TO_COAST) and open-drain CAN TX on PA12.
 */
 
 #include <cstdint>
-#include <stm32.h>
+
+#include "cmsis_device.h"
 #include "drive.h"
-#include "power_stage.h"
 #include "drv8305.h"
-#include "drv8305_spi.h"
 #include "drv8305_settings.h"
+#include "drv8305_spi.h"
+#include "mucore/chip/stm32f3/peripherals.hpp"
+#include "mucore/hal/platform.hpp"
+#include "power_stage.h"
 
+namespace {
 
-static Drv8305Gate gate_(drv8305_miniquad_1_0_settings, drv8305_spi_read,
-                         drv8305_spi_write, drive_gate_awake);
+using namespace mucore::stm32f3;
 
+static_assert(BOARD_HSE_HZ == 8000000U,
+              "clock configuration expects an 8 MHz crystal");
+
+constexpr ClockConfig kClockCfg = {8000000U, false, 1U, 9U};
+
+constexpr Pin kPinCanRx = {GPIOA, 11, 9};
+constexpr Pin kPinCanTx = {GPIOA, 12, 9};
+
+constexpr Pin kPinPwmA = {GPIOA, 8, 6};
+constexpr Pin kPinPwmB = {GPIOA, 9, 6};
+constexpr Pin kPinPwmC = {GPIOA, 10, 6};
+
+constexpr Pin kPinAdcIa = {GPIOA, 0, 0};
+constexpr Pin kPinAdcIb = {GPIOA, 1, 0};
+constexpr Pin kPinAdcIc = {GPIOA, 2, 0};
+constexpr Pin kPinAdcVbus = {GPIOA, 3, 0};
+
+constexpr Pin kPinSpi3Sck = {GPIOB, 3, 6};
+constexpr Pin kPinSpi3Miso = {GPIOB, 4, 6};
+constexpr Pin kPinSpi3Mosi = {GPIOB, 5, 6};
+constexpr Pin kPinDrvCs = {GPIOB, 0, 0};
+constexpr Pin kPinEnGate = {GPIOB, 7, 0};
+
+// Open-drain CAN TX as configured in mubl/board.h.
+BxCan g_can(kPinCanRx, kPinCanTx, Pin{}, true, mucore::irq::prio_device, true);
+InternalFlash g_param_flash(FLASH_PARAM_ADDRESS, 2U);
+
+Drv8305Gate g_gate(drv8305_miniquad_1_0_settings, drv8305_spi_read,
+                   drv8305_spi_write, drive_gate_awake);
+
+}  // namespace
 
 void board_init(void) {
-    RCC->AHBENR |= RCC_AHBENR_GPIOAEN | RCC_AHBENR_GPIOBEN | RCC_AHBENR_ADC1EN;
-    RCC->APB1ENR |= RCC_APB1ENR_CANEN | RCC_APB1ENR_SPI3EN;
-    RCC->APB2ENR |= RCC_APB2ENR_TIM1EN | RCC_APB2ENR_SYSCFGEN;
+  clock::init(kClockCfg);
+  if (!clock::hse_active()) {
+    mucore::platform::reset();
+  }
 
-    /* CAN from reset; can_init sets it up at the bootloader's bit rate */
-    RCC->APB1RSTR |= RCC_APB1RSTR_CANRST;
-    RCC->APB1RSTR &= ~RCC_APB1RSTR_CANRST;
-    gpio_config(GPIO_CAN_RX);
-    gpio_config(GPIO_CAN_TX);
+  RCC->AHBENR |= RCC_AHBENR_ADC1EN;
+  RCC->APB1ENR |= RCC_APB1ENR_SPI3EN;
+  RCC->APB2ENR |= RCC_APB2ENR_TIM1EN | RCC_APB2ENR_SYSCFGEN;
+  (void)RCC->APB2ENR;
 
-    /* The DRV8305 disabled until the drive enables it */
-    gpio_config(GPIO_EN_GATE);
+  // DRV8305 disabled until the drive enables it.
+  gpio::output(kPinEnGate, false);
 
-    gpio_config(GPIO_SPI3_SCK);
-    gpio_config(GPIO_SPI3_MISO);
-    gpio_config(GPIO_SPI3_MOSI);
-    gpio_config(GPIO_DRV_CS);
-    drv8305_spi_init();
+  gpio::alternate(kPinSpi3Sck, gpio::Pull::none, gpio::Speed::low);
+  gpio::alternate(kPinSpi3Miso, gpio::Pull::none, gpio::Speed::low);
+  gpio::alternate(kPinSpi3Mosi, gpio::Pull::none, gpio::Speed::low);
+  gpio::output(kPinDrvCs, true);
+  drv8305_spi_init(kPinDrvCs);
 
-    /* TIM1's outputs: not driven until the drive sets MOE */
-    gpio_config(GPIO_PWMA);
-    gpio_config(GPIO_PWMB);
-    gpio_config(GPIO_PWMC);
+  // TIM1 outputs: not driven until the drive sets MOE.
+  gpio::alternate(kPinPwmA, gpio::Pull::none, gpio::Speed::high);
+  gpio::alternate(kPinPwmB, gpio::Pull::none, gpio::Speed::high);
+  gpio::alternate(kPinPwmC, gpio::Pull::none, gpio::Speed::high);
 
-    gpio_config(GPIO_ADC1_CH1);
-    gpio_config(GPIO_ADC1_CH2);
-    gpio_config(GPIO_ADC1_CH3);
-    gpio_config(GPIO_ADC1_CH4);
+  gpio::analog(kPinAdcIa);
+  gpio::analog(kPinAdcIb);
+  gpio::analog(kPinAdcIc);
+  gpio::analog(kPinAdcVbus);
 }
 
+mucore::hal::CanBus& board_can(void) { return g_can; }
 
-void board_gate_init(void) {
-    gate_.configure();
-}
+mucore::hal::FlashStorage& board_param_flash(void) { return g_param_flash; }
 
+void board_gate_init(void) { g_gate.configure(); }
 
-void board_gate_enable(bool on) {
-    gpio_write(GPIO_EN_GATE, on);
-}
+void board_gate_enable(bool on) { gpio::write(kPinEnGate, on); }
 
+void board_gate_poll(struct gate_status_t& out) { g_gate.poll(out); }
 
-void board_gate_poll(struct gate_status_t& out) {
-    gate_.poll(out);
-}
-
-
-void board_gate_clear(void) {
-    gate_.clear();
-}
+void board_gate_clear(void) { g_gate.clear(); }

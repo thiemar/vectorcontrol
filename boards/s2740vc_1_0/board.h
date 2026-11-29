@@ -31,19 +31,17 @@
  *
  ****************************************************************************/
 
-
 /*
  * @file board.h
  *
  * Board configuration, force-included into every firmware source: the
- * crystal, the flash layout, the pins, and the power stage's constants and
- * limits. The pins are in app/chip/stm32.h's encoding, for gpio_config.
+ * crystal, the flash layout, and the power stage's constants and limits.
+ * Pin assignments are configured via mucore::stm32f3::gpio in board.cpp.
  */
-
 
 #pragma once
 
-/* The 8 MHz crystal (app/chip/<chip>/system.c) */
+/* The 8 MHz crystal (board.cpp) */
 #define BOARD_HSE_HZ 8000000u
 
 /*
@@ -54,7 +52,8 @@ bootloader never writes.
 */
 #define FLASH_PARAM_ADDRESS 0x0800F000
 
-/* Pins ***************************************************************************
+/* Pins (configured in board.cpp)
+ * *************************************************
  *
  *   GPIO      Function                             MPU        Board
  *                                                  Pin #      Name
@@ -72,21 +71,6 @@ bootloader never writes.
  *   PA[12]    PA12/CAN_TX                          22         CAN_TX
  *   PB[6]     PB06                                 29         CAN_SILENT
  */
-
-#define GPIO_CAN_RX (GPIO_AF(9) | GPIO_SPEED_MEDIUM | GPIO_PORTA | GPIO_PIN(11))
-#define GPIO_CAN_TX (GPIO_AF(9) | GPIO_SPEED_MEDIUM | GPIO_PORTA | GPIO_PIN(12))
-
-#define GPIO_PWMA (GPIO_AF(6) | GPIO_SPEED_HIGH | GPIO_PORTA | GPIO_PIN(8))
-#define GPIO_PWMB (GPIO_AF(6) | GPIO_SPEED_HIGH | GPIO_PORTA | GPIO_PIN(9))
-#define GPIO_PWMC (GPIO_AF(6) | GPIO_SPEED_HIGH | GPIO_PORTA | GPIO_PIN(10))
-
-#define GPIO_ADC1_CH1 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN(0))
-#define GPIO_ADC1_CH2 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN(1))
-#define GPIO_ADC1_CH3 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN(2))
-#define GPIO_ADC1_CH4 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN(3))
-
-#define GPIO_DAC1_OUT (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN(4))
-#define GPIO_CAN_SILENT (GPIO_OUTPUT | GPIO_PORTB | GPIO_PIN(6))
 
 /************************************************************************************
  * Power stage (app/include/power_stage.h)
@@ -125,7 +109,7 @@ measured.
 #define BOARD_PROBE_MAX_A 20.0f
 #define BOARD_PROBE_STILL_A 0.3f
 #define BOARD_IDENTIFY_START_FREQUENCY_HZ 2812.5f
-#define BOARD_IDENTIFY_MIN_V float(1.0/8.0)
+#define BOARD_IDENTIFY_MIN_V float(1.0 / 8.0)
 #define BOARD_IDENTIFY_START_V 0.25f
 #define BOARD_IDENTIFY_MAX_V 4.0f
 #define BOARD_IDENTIFY_MIN_I 0.5f

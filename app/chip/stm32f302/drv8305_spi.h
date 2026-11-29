@@ -24,13 +24,13 @@ SOFTWARE.
 
 #include <cstdint>
 
+#include "mucore/chip/stm32f3/chip.hpp"
 
 /*
-The DRV8305's SPI on the STM32F302 boards: SPI3, with the board's
-GPIO_DRV_CS as chip select. Main loop only; each frame takes about 2 us.
-Frames as drv8305.h expects: bit 15 read, bits 14-11 the address, bits 10-0
-the data.
+The DRV8305's SPI on the STM32F302 boards: SPI3 with the board's DRV_CS pin.
+Main loop only; each frame takes about 2 us. Frames as drv8305.h expects:
+bit 15 read, bits 14-11 the address, bits 10-0 the data.
 */
-void drv8305_spi_init(void);
+void drv8305_spi_init(mucore::stm32f3::Pin cs_pin);
 uint16_t drv8305_spi_read(uint8_t reg_addr);
 void drv8305_spi_write(uint8_t reg_addr, uint16_t reg_val);

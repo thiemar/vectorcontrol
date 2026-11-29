@@ -24,7 +24,6 @@ SOFTWARE.
 #include <stdint.h>
 #include <string.h>
 
-
 /*
 memcpy and memset for the firmware, in place of newlib-nano's byte loops:
 a word at a time when the pointers are aligned, four words to a loop. The
@@ -35,52 +34,51 @@ compiler does not turn their loops back into calls to themselves.
 */
 
 void* memcpy(void* restrict dst, const void* restrict src, size_t n) {
-    uint8_t* d = (uint8_t*)dst;
-    const uint8_t* s = (const uint8_t*)src;
+  uint8_t* d = (uint8_t*)dst;
+  const uint8_t* s = (const uint8_t*)src;
 
-    if ((((uintptr_t)d | (uintptr_t)s) & 3u) == 0u) {
-        uint32_t* dw = (uint32_t*)d;
-        const uint32_t* sw = (const uint32_t*)s;
-        for (; n >= 16u; n -= 16u, dw += 4, sw += 4) {
-            const uint32_t a = sw[0], b = sw[1], c = sw[2], e = sw[3];
-            dw[0] = a;
-            dw[1] = b;
-            dw[2] = c;
-            dw[3] = e;
-        }
-        for (; n >= 4u; n -= 4u) {
-            *dw++ = *sw++;
-        }
-        d = (uint8_t*)dw;
-        s = (const uint8_t*)sw;
+  if ((((uintptr_t)d | (uintptr_t)s) & 3u) == 0u) {
+    uint32_t* dw = (uint32_t*)d;
+    const uint32_t* sw = (const uint32_t*)s;
+    for (; n >= 16u; n -= 16u, dw += 4, sw += 4) {
+      const uint32_t a = sw[0], b = sw[1], c = sw[2], e = sw[3];
+      dw[0] = a;
+      dw[1] = b;
+      dw[2] = c;
+      dw[3] = e;
     }
-    while (n--) {
-        *d++ = *s++;
+    for (; n >= 4u; n -= 4u) {
+      *dw++ = *sw++;
     }
-    return dst;
+    d = (uint8_t*)dw;
+    s = (const uint8_t*)sw;
+  }
+  while (n--) {
+    *d++ = *s++;
+  }
+  return dst;
 }
 
-
 void* memset(void* dst, int value, size_t n) {
-    uint8_t* d = (uint8_t*)dst;
-    const uint8_t b = (uint8_t)value;
+  uint8_t* d = (uint8_t*)dst;
+  const uint8_t b = (uint8_t)value;
 
-    if ((((uintptr_t)d) & 3u) == 0u) {
-        uint32_t* dw = (uint32_t*)d;
-        const uint32_t w = 0x01010101u * b;
-        for (; n >= 16u; n -= 16u, dw += 4) {
-            dw[0] = w;
-            dw[1] = w;
-            dw[2] = w;
-            dw[3] = w;
-        }
-        for (; n >= 4u; n -= 4u) {
-            *dw++ = w;
-        }
-        d = (uint8_t*)dw;
+  if ((((uintptr_t)d) & 3u) == 0u) {
+    uint32_t* dw = (uint32_t*)d;
+    const uint32_t w = 0x01010101u * b;
+    for (; n >= 16u; n -= 16u, dw += 4) {
+      dw[0] = w;
+      dw[1] = w;
+      dw[2] = w;
+      dw[3] = w;
     }
-    while (n--) {
-        *d++ = b;
+    for (; n >= 4u; n -= 4u) {
+      *dw++ = w;
     }
-    return dst;
+    d = (uint8_t*)dw;
+  }
+  while (n--) {
+    *d++ = b;
+  }
+  return dst;
 }

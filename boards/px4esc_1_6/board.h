@@ -31,20 +31,17 @@
  *
  ****************************************************************************/
 
-
 /*
  * @file board.h
  *
  * Board configuration, force-included into every firmware source: the
- * crystal, the flash layout, the pins, and the power stage's constants and
- * limits. The pins are in app/chip/stm32.h's encoding, for gpio_config; the
- * board's pin table is in board.cpp.
+ * crystal, the flash layout, and the power stage's constants and limits.
+ * Pin assignments are configured via mucore::stm32f4::gpio in board.cpp.
  */
-
 
 #pragma once
 
-/* The 8 MHz crystal (app/chip/<chip>/system.c) */
+/* The 8 MHz crystal (board.cpp) */
 #define BOARD_HSE_HZ 8000000u
 
 /*
@@ -53,36 +50,6 @@ sector 0, the parameters in sectors 1-2 and the application in sectors 3-7
 (boards/<board>/mubl/board.h). The bootloader never writes the parameters.
 */
 #define FLASH_PARAM_ADDRESS 0x08004000
-
-/* Pins **************************************************************************/
-
-/* CAN1 on PB8 (RX) and PB9 (TX) */
-#define GPIO_CAN1_RX (GPIO_AF(9) | GPIO_SPEED_FAST | GPIO_PORTB | GPIO_PIN(8))
-#define GPIO_CAN1_TX (GPIO_AF(9) | GPIO_SPEED_FAST | GPIO_PORTB | GPIO_PIN(9))
-
-/* TIM1: CH1-3 on PA8-PA10, CH1N-CH3N on PA7, PB0 and PB1 */
-#define GPIO_TIM1_CH1 (GPIO_AF(1) | GPIO_SPEED_FAST | GPIO_PORTA | GPIO_PIN(8))
-#define GPIO_TIM1_CH2 (GPIO_AF(1) | GPIO_SPEED_FAST | GPIO_PORTA | GPIO_PIN(9))
-#define GPIO_TIM1_CH3 (GPIO_AF(1) | GPIO_SPEED_FAST | GPIO_PORTA | GPIO_PIN(10))
-#define GPIO_TIM1_CH1N (GPIO_AF(1) | GPIO_SPEED_FAST | GPIO_PORTA | GPIO_PIN(7))
-#define GPIO_TIM1_CH2N (GPIO_AF(1) | GPIO_SPEED_FAST | GPIO_PORTB | GPIO_PIN(0))
-#define GPIO_TIM1_CH3N (GPIO_AF(1) | GPIO_SPEED_FAST | GPIO_PORTB | GPIO_PIN(1))
-
-/* CURR_SENS1 (PC3, ADC1_IN13), CURR_SENS2 (PC2, ADC2_IN12), VBAT_SENS (PC1, ADC3_IN11) */
-#define GPIO_ADC1_IN13 (GPIO_ANALOG | GPIO_PORTC | GPIO_PIN(3))
-#define GPIO_ADC2_IN12 (GPIO_ANALOG | GPIO_PORTC | GPIO_PIN(2))
-#define GPIO_ADC3_IN11 (GPIO_ANALOG | GPIO_PORTC | GPIO_PIN(1))
-
-/* The DRV8302's open-drain status lines */
-#define GPIO_PWRGD (GPIO_INPUT | GPIO_PULLUP | GPIO_PORTC | GPIO_PIN(13))
-#define GPIO_OCTW (GPIO_INPUT | GPIO_PULLUP | GPIO_PORTC | GPIO_PIN(14))
-#define GPIO_FAULT (GPIO_INPUT | GPIO_PULLUP | GPIO_PORTC | GPIO_PIN(15))
-
-/* The DRV8302's control inputs, and OC_ADJ from DAC1 */
-#define GPIO_EN_GATE (GPIO_OUTPUT | GPIO_SPEED_FAST | GPIO_PORTA | GPIO_PIN(5))
-#define GPIO_DC_CAL (GPIO_OUTPUT | GPIO_SPEED_FAST | GPIO_PORTA | GPIO_PIN(6))
-#define GPIO_GAIN (GPIO_OUTPUT | GPIO_SPEED_FAST | GPIO_PORTB | GPIO_PIN(2))
-#define GPIO_OC_ADJ (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN(4))
 
 /************************************************************************************
  * Power stage (app/include/power_stage.h)
@@ -130,8 +97,8 @@ latched DRV8302 fault; it switches again about 10 ms after EN_GATE rises
 #define BOARD_PROBE_MAX_A 20.0f
 #define BOARD_PROBE_STILL_A 0.5f
 #define BOARD_IDENTIFY_START_FREQUENCY_HZ 2812.5f
-#define BOARD_IDENTIFY_MIN_V float(1.0/64.0)
-#define BOARD_IDENTIFY_START_V float(1.0/4.0)
+#define BOARD_IDENTIFY_MIN_V float(1.0 / 64.0)
+#define BOARD_IDENTIFY_START_V float(1.0 / 4.0)
 #define BOARD_IDENTIFY_MAX_V 2.0f
 #define BOARD_IDENTIFY_MIN_I 1.0f
 #define BOARD_IDENTIFY_MAX_I 4.0f

@@ -20,12 +20,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
-
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
-
 
 /*
 System services for the main loop, the same on every board: start-up, the
@@ -33,7 +31,6 @@ millisecond clock, the cycle counter, the unique ID, the watchdog and
 restarts; and the parameter storage (configuration.h). The power stage is
 the chip drive's (drive.h) and the board's (power_stage.h).
 */
-
 
 /*
 Clocks and pins (board_init), the cycle counter, the millisecond clock, and
@@ -47,7 +44,7 @@ uint32_t hal_time_ms(void);
 
 /* Core clock cycles (DWT CYCCNT), wrapping */
 static inline uint32_t hal_cycles(void) {
-    return *(volatile const uint32_t*)0xE0001004u;
+  return *(volatile const uint32_t*)0xE0001004u;
 }
 
 /* The MCU's 96-bit unique ID, zero-padded to DroneCAN's 16 bytes */

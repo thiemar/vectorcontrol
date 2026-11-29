@@ -1,12 +1,3 @@
-[submodule "third_party/mubl"]
-	path = third_party/mubl
-	url = https://github.com/thiemar/mubl
-[submodule "third_party/CMSIS_6"]
-	path = third_party/CMSIS_6
-	url = https://github.com/ARM-software/CMSIS_6
-[submodule "third_party/cmsis-device-f3"]
-	path = third_party/cmsis-device-f3
-	url = https://github.com/STMicroelectronics/cmsis-device-f3
-[submodule "third_party/cmsis-device-f4"]
-	path = third_party/cmsis-device-f4
-	url = https://github.com/STMicroelectronics/cmsis-device-f4
+[submodule "third_party/mucore"]
+	path = third_party/mucore
+	url = https://github.com/thiemar/mucore.git

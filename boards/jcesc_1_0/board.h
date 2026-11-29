@@ -31,19 +31,17 @@
  *
  ****************************************************************************/
 
-
 /*
  * @file board.h
  *
  * Board configuration, force-included into every firmware source: the
- * crystal, the flash layout, the pins, and the power stage's constants and
- * limits. The pins are in app/chip/stm32.h's encoding, for gpio_config.
+ * crystal, the flash layout, and the power stage's constants and limits.
+ * Pin assignments are configured via mucore::stm32f3::gpio in board.cpp.
  */
-
 
 #pragma once
 
-/* The 8 MHz crystal (app/chip/<chip>/system.c) */
+/* The 8 MHz crystal (board.cpp) */
 #define BOARD_HSE_HZ 8000000u
 
 /*
@@ -54,7 +52,8 @@ bootloader never writes.
 */
 #define FLASH_PARAM_ADDRESS 0x0800F000
 
-/* Pins ***************************************************************************
+/* Pins (configured in board.cpp)
+ * *************************************************
  *
  *   GPIO      Function                             MPU        Board
  *                                                  Pin #      Name
@@ -65,10 +64,9 @@ bootloader never writes.
  *   PA[2]     ADC1_IN3                              9         IC
  *   PA[3]     ADC1_IN4                             10         VSENSE
  *   PA[4]     ADC1_IN5                             11         VA
- *   PA[5]     PA05                                 12         SPI3_CS3 (HALL_CS)
- *   PA[6]     ADC1_IN10                            13         VB
- *   PA[7]     ADC1_IN15                            14         VC
- *   PA[8]     TIM1_CH1                             18         PWMA
+ *   PA[5]     PA05                                 12         SPI3_CS3
+ * (HALL_CS) PA[6]     ADC1_IN10                            13         VB PA[7]
+ * ADC1_IN15                            14         VC PA[8]     TIM1_CH1 18 PWMA
  *   PA[9]     TIM1_CH2                             19         PWMB
  *   PA[10]    TIM1_CH3                             20         PWMC
  *   PA[11]    PA11/CAN_RX                          21         CAN_RX
@@ -80,24 +78,6 @@ bootloader never writes.
  *   PB[6]     USART1_TX                            29         USART1_TX
  *   PB[7]     USART1_RX                            30         USART1_RX
  */
-
-#define GPIO_CAN_RX (GPIO_AF(9) | GPIO_SPEED_MEDIUM | GPIO_PORTA | GPIO_PIN(11))
-#define GPIO_CAN_TX (GPIO_AF(9) | GPIO_SPEED_MEDIUM | GPIO_PORTA | GPIO_PIN(12))
-
-#define GPIO_PWMA (GPIO_AF(6) | GPIO_SPEED_HIGH | GPIO_PORTA | GPIO_PIN(8))
-#define GPIO_PWMB (GPIO_AF(6) | GPIO_SPEED_HIGH | GPIO_PORTA | GPIO_PIN(9))
-#define GPIO_PWMC (GPIO_AF(6) | GPIO_SPEED_HIGH | GPIO_PORTA | GPIO_PIN(10))
-
-#define GPIO_ADC1_CH1 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN(0))
-#define GPIO_ADC1_CH2 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN(1))
-#define GPIO_ADC1_CH3 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN(2))
-#define GPIO_ADC1_CH4 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN(3))
-
-#define GPIO_SPI3_SCK (GPIO_AF(6) | GPIO_PORTB | GPIO_PIN(3))
-#define GPIO_SPI3_MISO (GPIO_AF(6) | GPIO_PORTB | GPIO_PIN(4))
-#define GPIO_SPI3_MOSI (GPIO_AF(6) | GPIO_PORTB | GPIO_PIN(5))
-#define GPIO_DRV_CS (GPIO_OUTPUT | GPIO_OUTPUT_SET | GPIO_PORTB | GPIO_PIN(0))
-#define GPIO_HALL_CS (GPIO_OUTPUT | GPIO_OUTPUT_SET | GPIO_PORTA | GPIO_PIN(5))
 
 /************************************************************************************
  * Power stage (app/include/power_stage.h)
@@ -141,7 +121,7 @@ current.
 #define BOARD_PROBE_MAX_A 20.0f
 #define BOARD_PROBE_STILL_A 0.3f
 #define BOARD_IDENTIFY_START_FREQUENCY_HZ 2812.5f
-#define BOARD_IDENTIFY_MIN_V float(1.0/8.0)
+#define BOARD_IDENTIFY_MIN_V float(1.0 / 8.0)
 #define BOARD_IDENTIFY_START_V 0.25f
 #define BOARD_IDENTIFY_MAX_V 4.0f
 #define BOARD_IDENTIFY_MIN_I 0.75f

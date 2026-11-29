@@ -1,6 +1,7 @@
-# ProfiCNC JC-ESC 1.0 (STM32F302, DRV8305)
-set(VC_CHIP stm32f302)
+# ProfiCNC JC-ESC 1.0 (STM32F302, DRV8305 on SPI3)
+set(VC_CHIP stm32f3)
 set(VC_DEVICE STM32F302x8)
-# Name, board ID, hardware version and the flash layout: mubl/board.h (the µBL board file)
-# The DRV8305 on SPI3
+set(VC_DRIVE_CHIP stm32f302)
+set(VC_CONFIG_SIZE 4K)
+set(VC_MIN_STACK 2K)
 set(VC_BOARD_SOURCES app/chip/stm32f302/drv8305_spi.cpp)

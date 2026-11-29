@@ -1,7 +1,12 @@
-# Pixhawk ESC 1.6 (STM32F446, DRV8302)
-set(VC_CHIP stm32f446)
+# Pixhawk ESC 1.6 (STM32F446RE, DRV8302)
+# Flash: 0x08000000 sector 0 µBL (16 KiB), sectors 1-2 parameters (32 KiB),
+#        0x0800C000 sectors 3-7 application (464 KiB).
+set(VC_CHIP stm32f4)
 set(VC_DEVICE STM32F446xx)
-# Name, board ID, hardware version and the flash layout: mubl/board.h (the µBL board file)
-# µBL's region (MUBL_BL_SIZE) runs up to the application and so covers the parameter sectors;
-# µBL itself must stay in sector 0.
+set(VC_DRIVE_CHIP stm32f446)
+set(VC_FLASH_ORIGIN 0x0800C000)
+set(VC_FLASH_SIZE 464K)
+set(VC_RAM_SIZE 112K)
+set(VC_RAM_RESERVED 256)
+set(VC_MIN_STACK 8K)
 set(VC_BOOTLOADER_MAX_SIZE 16384)

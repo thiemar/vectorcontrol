@@ -15,7 +15,7 @@
       "name": "firmware",
       "hidden": true,
       "generator": "Unix Makefiles",
-      "toolchainFile": "${sourceDir}/cmake/arm-none-eabi.cmake",
+      "toolchainFile": "${sourceDir}/third_party/mucore/cmake/arm-none-eabi.cmake",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "VECTORCONTROL_BOARD": "${presetName}",

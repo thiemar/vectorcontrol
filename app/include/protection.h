@@ -24,7 +24,6 @@ SOFTWARE.
 
 #include <cstdint>
 
-
 /*
 Board protection limits. Each board configuration header defines:
 
@@ -43,68 +42,48 @@ against it and switches the bridge off at once (CONTROL_FAULT_PHASE_OVERCURRENT,
 motor_control.h).
 */
 struct protection_limits_t {
-    float vbus_trip_v;
-    float vbus_regen_max_v;
-    float temp_derate_start_degc;
-    float temp_derate_end_degc;
-    float temp_derate_floor;
+  float vbus_trip_v;
+  float vbus_regen_max_v;
+  float temp_derate_start_degc;
+  float temp_derate_end_degc;
+  float temp_derate_floor;
 };
 
-
-#define PROTECTION_LIMITS_FROM_BOARD { \
-    BOARD_VBUS_TRIP_V, \
-    BOARD_VBUS_REGEN_MAX_V, \
-    BOARD_TEMP_DERATE_START_DEGC, \
-    BOARD_TEMP_DERATE_END_DEGC, \
-    BOARD_TEMP_DERATE_FLOOR \
-}
-
+#define PROTECTION_LIMITS_FROM_BOARD                                        \
+  {BOARD_VBUS_TRIP_V, BOARD_VBUS_REGEN_MAX_V, BOARD_TEMP_DERATE_START_DEGC, \
+   BOARD_TEMP_DERATE_END_DEGC, BOARD_TEMP_DERATE_FLOOR}
 
 /*
 True if any phase current exceeds the trip level. The third phase is
 -(i_a + i_b) for a balanced (star or delta) load.
 */
-inline bool protection_phase_overcurrent(
-    float i_a_a,
-    float i_b_a,
-    float trip_a
-) {
-    float i_c_a = -(i_a_a + i_b_a);
-    return i_a_a > trip_a || i_a_a < -trip_a ||
-           i_b_a > trip_a || i_b_a < -trip_a ||
-           i_c_a > trip_a || i_c_a < -trip_a;
+inline bool protection_phase_overcurrent(float i_a_a, float i_b_a,
+                                         float trip_a) {
+  float i_c_a = -(i_a_a + i_b_a);
+  return i_a_a > trip_a || i_a_a < -trip_a || i_b_a > trip_a ||
+         i_b_a < -trip_a || i_c_a > trip_a || i_c_a < -trip_a;
 }
-
 
 /*
 Integer version for the ADC interrupt: phase current samples in ADC counts,
 trip level in the same units.
 */
-inline bool protection_phase_overcurrent_lsb(
-    int32_t i_a_lsb,
-    int32_t i_b_lsb,
-    int32_t trip_lsb
-) {
-    int32_t i_c_lsb = -(i_a_lsb + i_b_lsb);
-    return i_a_lsb > trip_lsb || i_a_lsb < -trip_lsb ||
-           i_b_lsb > trip_lsb || i_b_lsb < -trip_lsb ||
-           i_c_lsb > trip_lsb || i_c_lsb < -trip_lsb;
+inline bool protection_phase_overcurrent_lsb(int32_t i_a_lsb, int32_t i_b_lsb,
+                                             int32_t trip_lsb) {
+  int32_t i_c_lsb = -(i_a_lsb + i_b_lsb);
+  return i_a_lsb > trip_lsb || i_a_lsb < -trip_lsb || i_b_lsb > trip_lsb ||
+         i_b_lsb < -trip_lsb || i_c_lsb > trip_lsb || i_c_lsb < -trip_lsb;
 }
 
-
 /* Bus voltage at which regenerative braking starts to derate */
-float protection_regen_start_v(
-    float boot_vbus_v,
-    const struct protection_limits_t& limits
-);
-
+float protection_regen_start_v(float boot_vbus_v,
+                               const struct protection_limits_t& limits);
 
 /*
 Fraction of the braking current allowed at this bus voltage: 1 up to
 regen_start_v, falling linearly to 0 at 10 % above it.
 */
 float protection_braking_scale(float vbus_v, float regen_start_v);
-
 
 /*
 The same, as the core applies it every step without a division: the
@@ -117,17 +96,14 @@ float protection_regen_slope_per_v(float regen_start_v);
 static inline float protection_braking_scale_at(float vbus_v,
                                                 float regen_start_v,
                                                 float slope_per_v) {
-    const float x = 1.0f - slope_per_v * (vbus_v - regen_start_v);
-    return x >= 1.0f ? 1.0f : (x > 0.0f ? x : 0.0f);
+  const float x = 1.0f - slope_per_v * (vbus_v - regen_start_v);
+  return x >= 1.0f ? 1.0f : (x > 0.0f ? x : 0.0f);
 }
-
 
 /*
 Fraction of the motor current limit allowed at this temperature: 1 up to the
 derate start, falling linearly to the floor at the derate end. A NaN reading
 gives 1, and a floor of 1 turns the derating off.
 */
-float protection_temperature_scale(
-    float temp_degc,
-    const struct protection_limits_t& limits
-);
+float protection_temperature_scale(float temp_degc,
+                                   const struct protection_limits_t& limits);

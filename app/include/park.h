@@ -24,51 +24,30 @@ SOFTWARE.
 
 #include "fixed.h"
 
-inline void __attribute__((always_inline))
-park_transform(
-    float dq[2],
-    const float alpha_beta[2],
-    float sin_theta,
-    float cos_theta
-) {
-    dq[0] = alpha_beta[0] * cos_theta + alpha_beta[1] * sin_theta;
-    dq[1] = -alpha_beta[0] * sin_theta + alpha_beta[1] * cos_theta;
+inline void __attribute__((always_inline)) park_transform(
+    float dq[2], const float alpha_beta[2], float sin_theta, float cos_theta) {
+  dq[0] = alpha_beta[0] * cos_theta + alpha_beta[1] * sin_theta;
+  dq[1] = -alpha_beta[0] * sin_theta + alpha_beta[1] * cos_theta;
 }
 
+inline void __attribute__((always_inline)) park_transform(
+    float dq[2], const float alpha_beta[2], float theta) {
+  float sin_theta, cos_theta;
 
-inline void __attribute__((always_inline))
-park_transform(
-    float dq[2],
-    const float alpha_beta[2],
-    float theta
-) {
-    float sin_theta, cos_theta;
-
-    sin_cos(sin_theta, cos_theta, theta);
-    park_transform(dq, alpha_beta, sin_theta, cos_theta);
+  sin_cos(sin_theta, cos_theta, theta);
+  park_transform(dq, alpha_beta, sin_theta, cos_theta);
 }
 
-
-inline void __attribute__((always_inline))
-inverse_park_transform(
-    float alpha_beta[2],
-    const float dq[2],
-    float sin_theta,
-    float cos_theta
-) {
-    alpha_beta[0] = dq[0] * cos_theta - dq[1] * sin_theta;
-    alpha_beta[1] = dq[0] * sin_theta + dq[1] * cos_theta;
+inline void __attribute__((always_inline)) inverse_park_transform(
+    float alpha_beta[2], const float dq[2], float sin_theta, float cos_theta) {
+  alpha_beta[0] = dq[0] * cos_theta - dq[1] * sin_theta;
+  alpha_beta[1] = dq[0] * sin_theta + dq[1] * cos_theta;
 }
 
+inline void __attribute__((always_inline)) inverse_park_transform(
+    float alpha_beta[2], const float dq[2], float theta) {
+  float sin_theta, cos_theta;
 
-inline void __attribute__((always_inline))
-inverse_park_transform(
-    float alpha_beta[2],
-    const float dq[2],
-    float theta
-) {
-    float sin_theta, cos_theta;
-
-    sin_cos(sin_theta, cos_theta, theta);
-    inverse_park_transform(alpha_beta, dq, sin_theta, cos_theta);
+  sin_cos(sin_theta, cos_theta, theta);
+  inverse_park_transform(alpha_beta, dq, sin_theta, cos_theta);
 }

@@ -21,99 +21,87 @@ SOFTWARE.
 */
 
 /*
-Sapog S2740VC 1.0: board_init and the gate driver hooks (power_stage.h).
-Single-input gate drivers with no configuration and no fault output, so
-the hooks do nothing; the phase overcurrent trip is the drive's
+Sapog S2740VC 1.0 (STM32F302K8): board_init, CAN/flash objects, and the gate
+driver hooks (power_stage.h). Single-input gate drivers with no configuration
+and no fault output; the phase overcurrent trip is in the drive
 (BOARD_PHASE_CURRENT_TRIP_A).
 */
 
 #include <cstdint>
-#include <stm32.h>
+
+#include "cmsis_device.h"
+#include "mucore/chip/stm32f3/peripherals.hpp"
+#include "mucore/hal/platform.hpp"
 #include "power_stage.h"
 
-/*
-S2740VC 1.0 pin definitions - STM32F302K8
+namespace {
 
-PIN   PORT   NUMBER    FUNCTION
-  1      -        -    VDD1
-  2      F        0    OSC_IN
-  3      F        1    -
-  4      -        -    NRST - debug access
-  5      -        -    VDDA
-  6      -        -    VSSA
-  7      A        0    ADC1_IN1 - Phase A current sense
-  8      A        1    ADC1_IN2 - Phase B current sense
-  9      A        2    ADC1_IN3 - Phase C current sense
- 10      A        3    ADC1_IN4 - VSENSE
- 11      A        4    DAC1_OUT1 - Vref
- 12      A        5    -
- 13      A        6    -
- 14      A        7    -
- 15      B        0    -
- 16      -        -    VSS2
- 17      -        -    VDD2
- 18      A        8    TIM1_CH1 - Phase A PWM
- 19      A        9    TIM1_CH2 - Phase B PWM
- 20      A       10    TIM1_CH3 - Phase C PWM
- 21      A       11    CAN_RX
- 22      A       12    CAN_TX
- 23      A       13    SWDIO - debug access
- 24      A       14    SWCLK - debug access
- 25      A       15    -
- 26      B        3    TRACESWO - debug access
- 27      B        4    -
- 28      B        5    -
- 29      B        6    /CAN_SILENT
- 30      B        7    -
- 31      -        -    BOOT0
- 32      -        -    VSS1
-*/
+using namespace mucore::stm32f3;
+
+static_assert(BOARD_HSE_HZ == 8000000U,
+              "clock configuration expects an 8 MHz crystal");
+
+// 8 MHz crystal -> 72 MHz SYSCLK, 36 MHz PCLK1, 72 MHz PCLK2.
+constexpr ClockConfig kClockCfg = {8000000U, false, 1U, 9U};
+
+constexpr Pin kPinCanRx = {GPIOA, 11, 9};
+constexpr Pin kPinCanTx = {GPIOA, 12, 9};
+constexpr Pin kPinCanSilent = {GPIOB, 6, 0};
+
+constexpr Pin kPinPwmA = {GPIOA, 8, 6};
+constexpr Pin kPinPwmB = {GPIOA, 9, 6};
+constexpr Pin kPinPwmC = {GPIOA, 10, 6};
+
+constexpr Pin kPinAdcIa = {GPIOA, 0, 0};
+constexpr Pin kPinAdcIb = {GPIOA, 1, 0};
+constexpr Pin kPinAdcIc = {GPIOA, 2, 0};
+constexpr Pin kPinAdcVbus = {GPIOA, 3, 0};
+constexpr Pin kPinDacVref = {GPIOA, 4, 0};
+
+BxCan g_can(kPinCanRx, kPinCanTx, kPinCanSilent, true);
+InternalFlash g_param_flash(FLASH_PARAM_ADDRESS, 2U);
+
+}  // namespace
 
 void board_init(void) {
-    RCC->AHBENR |= RCC_AHBENR_GPIOAEN | RCC_AHBENR_GPIOBEN | RCC_AHBENR_ADC1EN;
-    RCC->APB1ENR |= RCC_APB1ENR_CANEN | RCC_APB1ENR_DAC1EN;
-    RCC->APB2ENR |= RCC_APB2ENR_TIM1EN | RCC_APB2ENR_SYSCFGEN;
+  clock::init(kClockCfg);
+  if (!clock::hse_active()) {
+    mucore::platform::reset();
+  }
 
-    /* CAN from reset; can_init sets it up at the bootloader's bit rate */
-    RCC->APB1RSTR |= RCC_APB1RSTR_CANRST;
-    RCC->APB1RSTR &= ~RCC_APB1RSTR_CANRST;
-    gpio_config(GPIO_CAN_RX);
-    gpio_config(GPIO_CAN_TX);
-    gpio_config(GPIO_CAN_SILENT);
+  RCC->AHBENR |= RCC_AHBENR_ADC1EN;
+  RCC->APB1ENR |= RCC_APB1ENR_DAC1EN;
+  RCC->APB2ENR |= RCC_APB2ENR_TIM1EN | RCC_APB2ENR_SYSCFGEN;
+  (void)RCC->APB2ENR;
 
-    /*
-    TIM1's outputs: not driven until the drive sets MOE, so the gate
-    driver inputs float (every switch off) as they did as inputs
-    */
-    gpio_config(GPIO_PWMA);
-    gpio_config(GPIO_PWMB);
-    gpio_config(GPIO_PWMC);
+  // TIM1 outputs: not driven until the drive sets MOE, so gate driver inputs
+  // stay Hi-Z (all switches off).
+  gpio::alternate(kPinPwmA, gpio::Pull::none, gpio::Speed::high);
+  gpio::alternate(kPinPwmB, gpio::Pull::none, gpio::Speed::high);
+  gpio::alternate(kPinPwmC, gpio::Pull::none, gpio::Speed::high);
 
-    gpio_config(GPIO_ADC1_CH1);
-    gpio_config(GPIO_ADC1_CH2);
-    gpio_config(GPIO_ADC1_CH3);
-    gpio_config(GPIO_ADC1_CH4);
+  gpio::analog(kPinAdcIa);
+  gpio::analog(kPinAdcIb);
+  gpio::analog(kPinAdcIc);
+  gpio::analog(kPinAdcVbus);
 
-    /* The shunt amplifiers' reference: DAC1 at mid-scale (1.65 V) */
-    gpio_config(GPIO_DAC1_OUT);
-    DAC1->CR = DAC_CR_EN1;
-    DAC1->DHR12R1 = 0x800u;
+  // Shunt amplifiers' reference: DAC1 at mid-scale (1.65 V).
+  gpio::analog(kPinDacVref);
+  DAC1->CR = DAC_CR_EN1;
+  DAC1->DHR12R1 = 0x800U;
 }
 
+mucore::hal::CanBus& board_can(void) { return g_can; }
 
-void board_gate_init(void) {
-}
+mucore::hal::FlashStorage& board_param_flash(void) { return g_param_flash; }
 
+void board_gate_init(void) {}
 
-void board_gate_enable(bool __attribute__((unused)) on) {
-}
-
+void board_gate_enable(bool /*on*/) {}
 
 void board_gate_poll(struct gate_status_t& out) {
-    out.fault = 0u;
-    out.warning = 0u;
+  out.fault = 0U;
+  out.warning = 0U;
 }
 
-
-void board_gate_clear(void) {
-}
+void board_gate_clear(void) {}

@@ -26,10 +26,9 @@ SOFTWARE.
 #include <cstddef>
 #include <cstdint>
 
-#include "dronecan.h"
 #include "configuration.h"
+#include "dronecan.h"
 #include "supervisor.h"
-
 
 /*
 The ESC's DroneCAN node, on sfwa-dronecan's transport and node services
@@ -42,10 +41,10 @@ param.ExecuteOpcode, file.BeginFirmwareUpdate, RestartNode, GetNodeInfo and
 enumeration.Begin requests. A GetSet takes effect at once in RAM (the motor
 and control parameters at the next arm, see configuration.h); SAVE and ERASE
 are answered once the supervisor has written the flash, and refused, like
-restarts, updates and enumeration, while the motor is armed. Published: NodeStatus, esc.Status and
-thiemar.equipment.esc.Status (intervals and data type ID from the
-parameters), enumeration.Indication. The node ID comes from the bootloader,
-which allocates one before it starts the application (µBL's
+restarts, updates and enumeration, while the motor is armed. Published:
+NodeStatus, esc.Status and thiemar.equipment.esc.Status (intervals and data type
+ID from the parameters), enumeration.Indication. The node ID comes from the
+bootloader, which allocates one before it starts the application (µBL's
 MUBL_DC_WAIT_ALLOC); the node does no allocation of its own.
 */
 
@@ -55,126 +54,124 @@ MUBL_DC_WAIT_ALLOC); the node does no allocation of its own.
 /* Transfer priorities (0 is the highest) */
 #define NODE_STATUS_PRIORITY 16u
 
-/* Transmit queue, in frames, and the arena holding it and the receive buffers */
+/* Transmit queue, in frames, and the arena holding it and the receive buffers
+ */
 #define NODE_TX_CAPACITY 40u
 #define NODE_ARENA_SIZE 3072u
 
-
 struct node_identity_t {
-    const char* name;
-    uint8_t hw_version_major;
-    uint8_t hw_version_minor;
-    uint8_t sw_version_major;
-    uint8_t sw_version_minor;
-    uint32_t vcs_commit;
-    uint64_t image_crc;
-    uint8_t unique_id[16];
+  const char* name;
+  uint8_t hw_version_major;
+  uint8_t hw_version_minor;
+  uint8_t sw_version_major;
+  uint8_t sw_version_minor;
+  uint32_t vcs_commit;
+  uint64_t image_crc;
+  uint8_t unique_id[16];
 };
-
 
 enum node_restart_t {
-    NODE_RESTART_NONE = 0,
-    NODE_RESTART_REBOOT,            /* RestartNode */
-    NODE_RESTART_FIRMWARE_UPDATE    /* BeginFirmwareUpdate: hand over to the bootloader */
+  NODE_RESTART_NONE = 0,
+  NODE_RESTART_REBOOT,         /* RestartNode */
+  NODE_RESTART_FIRMWARE_UPDATE /* BeginFirmwareUpdate: hand over to the
+                                  bootloader */
 };
 
-
 class EscNode {
-public:
-    /*
-    Starts the node with `node_id`, 1 to 127. Returns false for any other
-    node ID, or if the transport does not fit NODE_ARENA_SIZE.
-    */
-    bool init(Configuration& configuration,
-              const struct node_identity_t& identity, uint8_t node_id,
-              uint64_t now_us);
+ public:
+  /*
+  Starts the node with `node_id`, 1 to 127. Returns false for any other
+  node ID, or if the transport does not fit NODE_ARENA_SIZE.
+  */
+  bool init(Configuration& configuration,
+            const struct node_identity_t& identity, uint8_t node_id,
+            uint64_t now_us);
 
-    /* A received CAN frame (extended ID, 0-8 data bytes) */
-    void receive(uint32_t can_id, const uint8_t* data, size_t length,
-                 uint64_t now_us);
+  /* A received CAN frame (extended ID, 0-8 data bytes) */
+  void receive(uint32_t can_id, const uint8_t* data, size_t length,
+               uint64_t now_us);
 
-    /* The next frame to send, or NULL; pop it once it is in a mailbox */
-    const dc_frame_t* peek(uint64_t now_us);
-    void pop(void);
-    bool tx_empty(void);
+  /* The next frame to send, or NULL; pop it once it is in a mailbox */
+  const dc_frame_t* peek(uint64_t now_us);
+  void pop(void);
+  bool tx_empty(void);
 
-    /*
-    Call every main loop iteration with the current ESC state: publishes the
-    status messages, runs the enumeration timer.
-    */
-    void update(const struct esc_state_t& esc, uint64_t now_us);
+  /*
+  Call every main loop iteration with the current ESC state: publishes the
+  status messages, runs the enumeration timer.
+  */
+  void update(const struct esc_state_t& esc, uint64_t now_us);
 
-    uint8_t node_id(void) const { return node_.node_id; }
+  uint8_t node_id(void) const { return node_.node_id; }
 
-    /* A RawCommand value for this ESC's index arrived since the last call */
-    bool take_throttle(int16_t& raw);
-    /* A BeepCommand arrived since the last call */
-    bool take_beep(float& frequency_hz, float& duration_s);
+  /* A RawCommand value for this ESC's index arrived since the last call */
+  bool take_throttle(int16_t& raw);
+  /* A BeepCommand arrived since the last call */
+  bool take_beep(float& frequency_hz, float& duration_s);
 
-    bool enumeration_active(void) const { return enumeration_active_; }
+  bool enumeration_active(void) const { return enumeration_active_; }
 
-    enum node_restart_t restart_request(void) const { return restart_; }
+  enum node_restart_t restart_request(void) const { return restart_; }
 
-    /*
-    param.ExecuteOpcode SAVE or ERASE waits for the supervisor (the flash can
-    only be written with the bridge off): the request, then the answer.
-    */
-    enum supervisor_flash_t param_write_request(void) const {
-        return param_write_;
-    }
-    void finish_param_write(bool ok);
-    uint8_t update_server(void) const { return update_server_; }
-    const char* update_path(void) const { return update_path_; }
+  /*
+  param.ExecuteOpcode SAVE or ERASE waits for the supervisor (the flash can
+  only be written with the bridge off): the request, then the answer.
+  */
+  enum supervisor_flash_t param_write_request(void) const {
+    return param_write_;
+  }
+  void finish_param_write(bool ok);
+  uint8_t update_server(void) const { return update_server_; }
+  const char* update_path(void) const { return update_path_; }
 
-    const dc_node_stats_t& stats(void) const { return node_.stats; }
+  const dc_node_stats_t& stats(void) const { return node_.stats; }
 
-private:
-    static void on_raw_command_(dc_node_t* node, const dc_transfer_t* t,
-                                void* user);
-    static void on_beep_command_(dc_node_t* node, const dc_transfer_t* t,
+ private:
+  static void on_raw_command_(dc_node_t* node, const dc_transfer_t* t,
+                              void* user);
+  static void on_beep_command_(dc_node_t* node, const dc_transfer_t* t,
+                               void* user);
+  static void on_get_set_(dc_node_t* node, const dc_transfer_t* t, void* user);
+  static void on_execute_opcode_(dc_node_t* node, const dc_transfer_t* t,
                                  void* user);
-    static void on_get_set_(dc_node_t* node, const dc_transfer_t* t,
-                            void* user);
-    static void on_execute_opcode_(dc_node_t* node, const dc_transfer_t* t,
-                                   void* user);
-    static void on_begin_firmware_update_(dc_node_t* node,
-                                          const dc_transfer_t* t, void* user);
-    static void on_restart_node_(dc_node_t* node, const dc_transfer_t* t,
-                                 void* user);
-    static void on_enumeration_begin_(dc_node_t* node, const dc_transfer_t* t,
-                                      void* user);
+  static void on_begin_firmware_update_(dc_node_t* node, const dc_transfer_t* t,
+                                        void* user);
+  static void on_restart_node_(dc_node_t* node, const dc_transfer_t* t,
+                               void* user);
+  static void on_enumeration_begin_(dc_node_t* node, const dc_transfer_t* t,
+                                    void* user);
 
-    bool stopped_(void) const { return !esc_.armed; }
-    uint8_t esc_index_(void);
-    void publish_status_(uint64_t now_us);
-    void publish_extended_status_(uint64_t now_us);
-    void update_enumeration_(uint64_t now_us);
+  bool stopped_(void) const { return !esc_.armed; }
+  uint8_t esc_index_(void);
+  void publish_status_(uint64_t now_us);
+  void publish_extended_status_(uint64_t now_us);
+  void update_enumeration_(uint64_t now_us);
 
-    Configuration* configuration_;
+  Configuration* configuration_;
 
-    dc_node_t node_;
-    dc_services_t services_;
-    dc_subscription_t subscriptions_[8];
-    alignas(8) uint8_t arena_[NODE_ARENA_SIZE];
-    uint64_t now_us_;
-    uint64_t last_tick_us_;
+  dc_node_t node_;
+  dc_services_t services_;
+  dc_subscription_t subscriptions_[8];
+  alignas(8) uint8_t arena_[NODE_ARENA_SIZE];
+  uint64_t now_us_;
+  uint64_t last_tick_us_;
 
-    struct esc_state_t esc_;
-    uint64_t status_time_us_;
-    uint64_t extended_status_time_us_;
+  struct esc_state_t esc_;
+  uint64_t status_time_us_;
+  uint64_t extended_status_time_us_;
 
-    bool throttle_pending_;
-    int16_t throttle_raw_;
-    bool beep_pending_;
-    float beep_frequency_hz_;
-    float beep_duration_s_;
+  bool throttle_pending_;
+  int16_t throttle_raw_;
+  bool beep_pending_;
+  float beep_frequency_hz_;
+  float beep_duration_s_;
 
-    bool enumeration_active_;
-    uint64_t enumeration_deadline_us_;
+  bool enumeration_active_;
+  uint64_t enumeration_deadline_us_;
 
-    enum node_restart_t restart_;
-    enum supervisor_flash_t param_write_;
-    dc_transfer_t param_write_transfer_;    /* the request's header, to answer it */
-    uint8_t update_server_;
-    char update_path_[201];
+  enum node_restart_t restart_;
+  enum supervisor_flash_t param_write_;
+  dc_transfer_t param_write_transfer_; /* the request's header, to answer it */
+  uint8_t update_server_;
+  char update_path_[201];
 };

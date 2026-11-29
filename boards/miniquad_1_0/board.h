@@ -31,19 +31,17 @@
  *
  ****************************************************************************/
 
-
 /*
  * @file board.h
  *
  * Board configuration, force-included into every firmware source: the
- * crystal, the flash layout, the pins, and the power stage's constants and
- * limits. The pins are in app/chip/stm32.h's encoding, for gpio_config.
+ * crystal, the flash layout, and the power stage's constants and limits.
+ * Pin assignments are configured via mucore::stm32f3::gpio in board.cpp.
  */
-
 
 #pragma once
 
-/* The 8 MHz crystal (app/chip/<chip>/system.c) */
+/* The 8 MHz crystal (board.cpp) */
 #define BOARD_HSE_HZ 8000000u
 
 /*
@@ -54,7 +52,8 @@ bootloader never writes.
 */
 #define FLASH_PARAM_ADDRESS 0x0800F000
 
-/* Pins ***************************************************************************
+/* Pins (configured in board.cpp)
+ * *************************************************
  *
  *   GPIO      Function                             MPU        Board
  *                                                  Pin #      Name
@@ -68,32 +67,13 @@ bootloader never writes.
  *   PA[9]     TIM1_CH2                             19         PWMB
  *   PA[10]    TIM1_CH3                             20         PWMC
  *   PA[11]    PA11/CAN_RX                          21         CAN_RX
- *   PA[12]    PA12/CAN_TX                          22         CAN_TX
+ *   PA[12]    PA12/CAN_TX (open drain)             22         CAN_TX
  *   PB[0]     PB00                                 15         SPI3_CS (DRV_CS)
  *   PB[3]     SPI3_SCK                             26         SPI3_SCK
  *   PB[4]     SPI3_MISO                            27         SPI3_MISO
  *   PB[5]     SPI3_MOSI                            28         SPI3_MOSI
  *   PB[7]     PB07                                 30         EN_GATE
  */
-
-#define GPIO_CAN_RX (GPIO_AF(9) | GPIO_SPEED_MEDIUM | GPIO_PORTA | GPIO_PIN(11))
-/* CAN TX open drain on this board, as µBL drives it (mubl/board.h) */
-#define GPIO_CAN_TX (GPIO_AF(9) | GPIO_SPEED_MEDIUM | GPIO_OPENDRAIN | GPIO_PORTA | GPIO_PIN(12))
-
-#define GPIO_PWMA (GPIO_AF(6) | GPIO_SPEED_HIGH | GPIO_PORTA | GPIO_PIN(8))
-#define GPIO_PWMB (GPIO_AF(6) | GPIO_SPEED_HIGH | GPIO_PORTA | GPIO_PIN(9))
-#define GPIO_PWMC (GPIO_AF(6) | GPIO_SPEED_HIGH | GPIO_PORTA | GPIO_PIN(10))
-
-#define GPIO_ADC1_CH1 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN(0))
-#define GPIO_ADC1_CH2 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN(1))
-#define GPIO_ADC1_CH3 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN(2))
-#define GPIO_ADC1_CH4 (GPIO_ANALOG | GPIO_PORTA | GPIO_PIN(3))
-
-#define GPIO_SPI3_SCK (GPIO_AF(6) | GPIO_PORTB | GPIO_PIN(3))
-#define GPIO_SPI3_MISO (GPIO_AF(6) | GPIO_PORTB | GPIO_PIN(4))
-#define GPIO_SPI3_MOSI (GPIO_AF(6) | GPIO_PORTB | GPIO_PIN(5))
-#define GPIO_DRV_CS (GPIO_OUTPUT | GPIO_OUTPUT_SET | GPIO_PORTB | GPIO_PIN(0))
-#define GPIO_EN_GATE (GPIO_OUTPUT | GPIO_PORTB | GPIO_PIN(7))
 
 /************************************************************************************
  * Power stage (app/include/power_stage.h)
@@ -137,7 +117,7 @@ has always waited; not measured).
 #define BOARD_PROBE_MAX_A 15.0f
 #define BOARD_PROBE_STILL_A 0.3f
 #define BOARD_IDENTIFY_START_FREQUENCY_HZ 2812.5f
-#define BOARD_IDENTIFY_MIN_V float(1.0/8.0)
+#define BOARD_IDENTIFY_MIN_V float(1.0 / 8.0)
 #define BOARD_IDENTIFY_START_V 0.25f
 #define BOARD_IDENTIFY_MAX_V 4.0f
 #define BOARD_IDENTIFY_MIN_I 0.75f

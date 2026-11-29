@@ -23,8 +23,8 @@ SOFTWARE.
 #pragma once
 
 #include <cstdint>
-#include "motor_control.h"
 
+#include "motor_control.h"
 
 /*
 The power stage drive: TIM1's PWM, the ADC's phase current and bus voltage
@@ -63,7 +63,6 @@ vector or the identifier's test voltage, and an occasional overrun there
 (the end of a probe or of an identification test, taking parameters at an
 arm) repeats the last period's duties, which those states allow for.
 */
-
 
 /* The board's limits and timing for the control core */
 void drive_limits(struct control_limits_t& out);

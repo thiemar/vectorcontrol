@@ -21,75 +21,97 @@ SOFTWARE.
 */
 
 /*
-JC-ESC 1.0: board_init and the gate driver hooks (power_stage.h). A DRV8305
-on SPI3 in 3-input mode, with no EN_GATE line: it is always enabled, and
-with MOE off its INHx inputs read low, which holds the low sides on, so the
-rotor cannot coast (BOARD_CAN_COAST 0).
+JC-ESC 1.0 (STM32F302K8): board_init, CAN/flash objects, and gate driver hooks
+(power_stage.h). DRV8305 on SPI3 in 3-input mode with no EN_GATE line
+(BOARD_CAN_COAST 0).
 */
 
 #include <cstdint>
-#include <stm32.h>
-#include "power_stage.h"
+
+#include "cmsis_device.h"
 #include "drv8305.h"
-#include "drv8305_spi.h"
 #include "drv8305_settings.h"
+#include "drv8305_spi.h"
+#include "mucore/chip/stm32f3/peripherals.hpp"
+#include "mucore/hal/platform.hpp"
+#include "power_stage.h"
 
+namespace {
 
-/* Never disabled: always awake, never woken again */
-static uint32_t board_gate_awake_(void) {
-    return 1u;
-}
+using namespace mucore::stm32f3;
 
-static Drv8305Gate gate_(drv8305_jcesc_1_0_settings, drv8305_spi_read,
-                         drv8305_spi_write, board_gate_awake_);
+static_assert(BOARD_HSE_HZ == 8000000U,
+              "clock configuration expects an 8 MHz crystal");
 
+constexpr ClockConfig kClockCfg = {8000000U, false, 1U, 9U};
+
+constexpr Pin kPinCanRx = {GPIOA, 11, 9};
+constexpr Pin kPinCanTx = {GPIOA, 12, 9};
+
+constexpr Pin kPinPwmA = {GPIOA, 8, 6};
+constexpr Pin kPinPwmB = {GPIOA, 9, 6};
+constexpr Pin kPinPwmC = {GPIOA, 10, 6};
+
+constexpr Pin kPinAdcIa = {GPIOA, 0, 0};
+constexpr Pin kPinAdcIb = {GPIOA, 1, 0};
+constexpr Pin kPinAdcIc = {GPIOA, 2, 0};
+constexpr Pin kPinAdcVbus = {GPIOA, 3, 0};
+
+constexpr Pin kPinSpi3Sck = {GPIOB, 3, 6};
+constexpr Pin kPinSpi3Miso = {GPIOB, 4, 6};
+constexpr Pin kPinSpi3Mosi = {GPIOB, 5, 6};
+constexpr Pin kPinDrvCs = {GPIOB, 0, 0};
+constexpr Pin kPinHallCs = {GPIOA, 5, 0};
+
+BxCan g_can(kPinCanRx, kPinCanTx);
+InternalFlash g_param_flash(FLASH_PARAM_ADDRESS, 2U);
+
+// Never disabled: always awake, never woken again.
+uint32_t board_gate_awake_(void) { return 1U; }
+
+Drv8305Gate g_gate(drv8305_jcesc_1_0_settings, drv8305_spi_read,
+                   drv8305_spi_write, board_gate_awake_);
+
+}  // namespace
 
 void board_init(void) {
-    RCC->AHBENR |= RCC_AHBENR_GPIOAEN | RCC_AHBENR_GPIOBEN | RCC_AHBENR_ADC1EN;
-    RCC->APB1ENR |= RCC_APB1ENR_CANEN | RCC_APB1ENR_SPI3EN;
-    RCC->APB2ENR |= RCC_APB2ENR_TIM1EN | RCC_APB2ENR_SYSCFGEN;
+  clock::init(kClockCfg);
+  if (!clock::hse_active()) {
+    mucore::platform::reset();
+  }
 
-    /* CAN from reset; can_init sets it up at the bootloader's bit rate */
-    RCC->APB1RSTR |= RCC_APB1RSTR_CANRST;
-    RCC->APB1RSTR &= ~RCC_APB1RSTR_CANRST;
-    gpio_config(GPIO_CAN_RX);
-    gpio_config(GPIO_CAN_TX);
+  RCC->AHBENR |= RCC_AHBENR_ADC1EN;
+  RCC->APB1ENR |= RCC_APB1ENR_SPI3EN;
+  RCC->APB2ENR |= RCC_APB2ENR_TIM1EN | RCC_APB2ENR_SYSCFGEN;
+  (void)RCC->APB2ENR;
 
-    /* SPI3 to the DRV8305; the Hall sensor interface is not used */
-    gpio_config(GPIO_SPI3_SCK);
-    gpio_config(GPIO_SPI3_MISO);
-    gpio_config(GPIO_SPI3_MOSI);
-    gpio_config(GPIO_HALL_CS);
-    gpio_config(GPIO_DRV_CS);
-    drv8305_spi_init();
+  // SPI3 to the DRV8305; Hall sensor CS kept high (unused).
+  gpio::alternate(kPinSpi3Sck, gpio::Pull::none, gpio::Speed::low);
+  gpio::alternate(kPinSpi3Miso, gpio::Pull::none, gpio::Speed::low);
+  gpio::alternate(kPinSpi3Mosi, gpio::Pull::none, gpio::Speed::low);
+  gpio::output(kPinHallCs, true);
+  gpio::output(kPinDrvCs, true);
+  drv8305_spi_init(kPinDrvCs);
 
-    /* TIM1's outputs: not driven until the drive sets MOE */
-    gpio_config(GPIO_PWMA);
-    gpio_config(GPIO_PWMB);
-    gpio_config(GPIO_PWMC);
+  // TIM1 outputs: not driven until the drive sets MOE.
+  gpio::alternate(kPinPwmA, gpio::Pull::none, gpio::Speed::high);
+  gpio::alternate(kPinPwmB, gpio::Pull::none, gpio::Speed::high);
+  gpio::alternate(kPinPwmC, gpio::Pull::none, gpio::Speed::high);
 
-    /* Shunts A, B, C and the bus voltage (the phase voltages are not used) */
-    gpio_config(GPIO_ADC1_CH1);
-    gpio_config(GPIO_ADC1_CH2);
-    gpio_config(GPIO_ADC1_CH3);
-    gpio_config(GPIO_ADC1_CH4);
+  gpio::analog(kPinAdcIa);
+  gpio::analog(kPinAdcIb);
+  gpio::analog(kPinAdcIc);
+  gpio::analog(kPinAdcVbus);
 }
 
+mucore::hal::CanBus& board_can(void) { return g_can; }
 
-void board_gate_init(void) {
-    gate_.configure();
-}
+mucore::hal::FlashStorage& board_param_flash(void) { return g_param_flash; }
 
+void board_gate_init(void) { g_gate.configure(); }
 
-void board_gate_enable(bool __attribute__((unused)) on) {
-}
+void board_gate_enable(bool /*on*/) {}
 
+void board_gate_poll(struct gate_status_t& out) { g_gate.poll(out); }
 
-void board_gate_poll(struct gate_status_t& out) {
-    gate_.poll(out);
-}
-
-
-void board_gate_clear(void) {
-    gate_.clear();
-}
+void board_gate_clear(void) { g_gate.clear(); }

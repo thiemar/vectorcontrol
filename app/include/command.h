@@ -24,7 +24,6 @@ SOFTWARE.
 
 #include <cstdint>
 
-
 /*
 The throttle, from esc.RawCommand to the control core's run and throttle
 (motor_control.h). A non-zero value arms and runs the motor; zero stops it
@@ -34,27 +33,26 @@ COMMAND_TIMEOUT_MS stops it too. Negative values run the other way.
 */
 #define COMMAND_TIMEOUT_MS 500u
 
-
 class ThrottleCommand {
-public:
-    void reset(void) {
-        active_ = false;
-        throttle_ = 0.0f;
-        last_ms_ = 0u;
-    }
+ public:
+  void reset(void) {
+    active_ = false;
+    throttle_ = 0.0f;
+    last_ms_ = 0u;
+  }
 
-    /* A RawCommand value addressed to this ESC: -8192 .. 8191 */
-    void receive(int16_t raw, uint32_t now_ms);
+  /* A RawCommand value addressed to this ESC: -8192 .. 8191 */
+  void receive(int16_t raw, uint32_t now_ms);
 
-    /* Every main loop iteration, received or not */
-    void update(uint32_t now_ms);
+  /* Every main loop iteration, received or not */
+  void update(uint32_t now_ms);
 
-    bool run(void) const { return active_; }
-    /* -1 .. 1: the fraction of the lower of mot_v_max and the bus voltage */
-    float throttle(void) const { return active_ ? throttle_ : 0.0f; }
+  bool run(void) const { return active_; }
+  /* -1 .. 1: the fraction of the lower of mot_v_max and the bus voltage */
+  float throttle(void) const { return active_ ? throttle_ : 0.0f; }
 
-private:
-    bool active_ = false;
-    float throttle_ = 0.0f;
-    uint32_t last_ms_ = 0u;
+ private:
+  bool active_ = false;
+  float throttle_ = 0.0f;
+  uint32_t last_ms_ = 0u;
 };

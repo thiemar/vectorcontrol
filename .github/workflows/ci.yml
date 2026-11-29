@@ -2,41 +2,82 @@ name: CI
 
 on:
   push:
+    branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  host-tests:
+  lint:
+    name: Formatting (clang-format) and static analysis (clang-tidy)
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install LLVM 18 clang, clang-format, and clang-tidy
+        run: sudo apt-get update && sudo apt-get install -y clang-18 clang-format-18 clang-tidy-18
+
+      - name: Check C and C++ formatting (Google style, .clang-format)
+        run: |
+          clang-format-18 --version
+          git ls-files 'app/*.h' 'app/*.hpp' 'app/*.c' 'app/*.cpp' 'boards/*.h' 'boards/*.hpp' 'boards/*.c' 'boards/*.cpp' 'tests/*.h' 'tests/*.hpp' 'tests/*.c' 'tests/*.cpp' \
+            | grep -v '^app/dronecan/dronecan\.[ch]$' \
+            | grep -v '^boards/.*/mubl/board\.h$' \
+            | xargs clang-format-18 --dry-run -Werror
+
+      - name: Configure host build with compilation database
+        run: |
+          cmake --preset host -B build-tidy \
+            -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
+      - name: Run clang-tidy (.clang-tidy)
+        run: run-clang-tidy-18 -p build-tidy -quiet -j 4 "$PWD/(app/src|tests)/"
+
+  host-tests:
+    name: Host unit tests (ASan + UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
       - name: Configure
         run: cmake --preset host
+
       - name: Build
         run: cmake --build --preset host -j4
+
       - name: Test
         run: ctest --preset host
 
   firmware:
+    name: Firmware (${{ matrix.preset }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        board: [s2740vc_1_0, jcesc_1_0, miniquad_1_0, px4esc_1_6]
+        preset: [s2740vc_1_0, jcesc_1_0, miniquad_1_0, px4esc_1_6]
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: true   # third_party/mubl (the bootloader) and the CMSIS headers
+          submodules: recursive
+
       - name: Install Arm GNU toolchain
         run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib
+
       - name: Configure
-        run: cmake --preset ${{ matrix.board }}
-      - name: Build the application and the bootloader (with the float-only and fault-vector checks)
-        run: cmake --build --preset ${{ matrix.board }} -j4
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.board }}
-          path: |
-            build/${{ matrix.board }}/*.elf
-            build/${{ matrix.board }}/*.bin
-            build/${{ matrix.board }}/*.hex
-            build/${{ matrix.board }}/*.apj
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build firmware and bootloader
+        run: cmake --build --preset ${{ matrix.preset }} -j4

@@ -16,8 +16,8 @@ flash or the gate driver's SPI runs in the main loop. They share state only thro
 | Gate driver policy | `drv8305.h`/`drv8305.cpp`: the DRV8305's registers and `Drv8305Gate` (configure, poll, clear) over a read/write function pair | none |
 | Chip drive | `app/chip/<chip>/drive.cpp` (STM32F302, STM32F446) and `app/chip/drive_board.h` (shared by both): TIM1, the ADC, the control interrupt, the bridge and gate wake state | TIM1, ADC |
 | Board | `boards/<board>/board.h` (constants: crystal, pins, ratings, timing), `boards/<board>/board.cpp` (clocks and pins, and the gate driver hooks of `power_stage.h`) | GPIO, DAC, SPI |
-| Chip support | CMSIS (`third_party/CMSIS_6`, `third_party/cmsis-device-f3`, `third_party/cmsis-device-f4`: registers, interrupt numbers, NVIC and reset), `app/chip/<chip>/chip.h` (the device header, the family's clocks, interrupt lines and flash) and `chip.cmake` (compiler flags, include paths), `app/chip/stm32.h` (pin encoding, chip functions), `app/chip/startup.c` (vector table, reset handler), `app/chip/stm32.c` (GPIO, SysTick, bounded wait), `app/chip/<chip>/system.c` (clocks, flash erase and write), `app/chip/app.ld` | clocks, flash, GPIO, NVIC, SysTick |
-| System services | `hal.h`/`hal.cpp` (clock, cycle counter, watchdog, unique ID, parameter flash, fault stop), `can.h`/`can.cpp` (bxCAN, receive queue filled by interrupt), `boot.h`/`boot.cpp` (the µBL handoff) | the rest |
+| Chip support | `third_party/mucore` (`mucore/arch/cortex_m/*`, `mucore/chip/stm32f3/*`, `mucore/chip/stm32f4/*`, linker script, startup, fault recording with `mucore_on_fault()`) | clocks, flash, GPIO, NVIC, SysTick, bxCAN, µBL handoff |
+| System services | `hal.h`/`hal.cpp` (delegating clock, cycle counter, watchdog, unique ID, parameter flash, bxCAN, µBL handoff to µcore, plus `mucore_on_fault()` emergency stop) | TIM1 MOE on fault, delegates the rest to µcore |
 | Start-up and main loop | `app/src/main.cpp` | none directly |
 
 Everything above the chip drive builds unchanged for the host tests, which run the core, the
@@ -151,7 +151,7 @@ which those states allow for.
 | main loop | core | motor and control parameters with their revision | `MotorControl::set_params`: derived into the bank the core is not using and offered; the core takes the offer by switching a pointer, at the next arm (at once while the bridge is off) |
 | core | main loop | state, fault, speed, angle, d-q current and voltage, power, phi, identification results | `MotorControl::read_telemetry` (`WordPublisher`): every 10 ms, and within 22 steps of a state or fault change, one word per step from `finish` into the back of two buffers, then a swap; the currents, voltages and power as sums over the period with their count, divided by the main loop |
 | control interrupt | main loop | gate driver awake (a number per enable, 0 while off or waking) | `drive_gate_awake` |
-| CAN interrupt | main loop | received frames | the queue in `can.cpp` |
+| CAN interrupt | main loop | received frames | µcore's `BxCan` 32-deep receive queue |
 
 Only the control interrupt writes the core's state, and the core owns its state machine (review
 issue 17): the main loop asks, through the command, and the core decides.

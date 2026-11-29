@@ -32,398 +32,350 @@ period at the trough. OC1-3 are PWM mode 1 (high side on while CNT < CCR),
 the low-side window centred on the peak. OC4 (PWM mode 1, CCR4 = TOP - 1)
 rises just after the peak, which triggers the injected conversions.
 
-Two shunts: phases A and B are sampled at the peak, so their low-side
-windows must cover the dead time, the amplifiers' settling and the sample.
-Where A or B would need a longer duty, the common mode is moved down (the
-line voltages stay the same) as far as the lowest phase allows, so the
-limit applies only from about 0.9 modulation up (control_limits_t).
-
 ADC clock PCLK2 / 4 = 22.5 MHz, 15-cycle samples. The MCU's temperature
 sensor (ADC1_IN18) is a regular conversion of ADC1 that the main loop
 starts and reads.
 */
 
-#include <cstdint>
-#include <algorithm>
-#include <stm32.h>
-#include "hal.h"
 #include "drive.h"
+
+#include <algorithm>
+#include <cstdint>
+
+#include "cmsis_device.h"
 #include "drive_board.h"
+#include "hal.h"
 #include "motor_control_step.h"
+#include "mucore/arch/cortex_m/irq.hpp"
+#include "mucore/hal/platform.hpp"
 #include "protection.h"
 
-
-static_assert(BOARD_CONTROL_DIV == 1u || BOARD_CONTROL_DIV == 2u,
+static_assert(BOARD_CONTROL_DIV == 1U || BOARD_CONTROL_DIV == 2U,
               "one or two PWM periods per control period");
 
-#define DRIVE_TIM_CLK_HZ STM32_TIM1_HZ   /* 180 MHz: dead time */
-#define DRIVE_TIM_PSC 4u
-#define DRIVE_TIM_HZ (DRIVE_TIM_CLK_HZ / DRIVE_TIM_PSC)   /* counter: 45 MHz */
-#define DRIVE_ADC_HZ (STM32_PCLK2_HZ / 4u)         /* 22.5 MHz */
-#define DRIVE_ADC_TEMP_CHANNEL 18u
+namespace {
 
-/* Output compare mode (OCxM) and sample times (SMPx), in ADC cycles */
-static constexpr uint32_t kOcPwm1 = 6u;
-static constexpr uint32_t kSmp15 = 1u;
-static constexpr uint32_t kSmp480 = 7u;
+constexpr uint32_t kDriveTimClkHz = 180000000U;  // APB2 timers at 2 * PCLK2
+constexpr uint32_t kDriveTimPsc = 4U;
+constexpr uint32_t kDriveTimHz = kDriveTimClkHz / kDriveTimPsc;  // 45 MHz
+constexpr uint32_t kDriveAdcHz = 90000000U / 4U;                 // 22.5 MHz
+constexpr uint32_t kDriveAdcTempChannel = 18U;
 
-static constexpr uint32_t kPeriodTicks = DRIVE_TIM_HZ / BOARD_PWM_FREQUENCY_HZ;
-static_assert(kPeriodTicks * BOARD_PWM_FREQUENCY_HZ == DRIVE_TIM_HZ &&
-              !(kPeriodTicks & 1u), "a whole, even number of ticks per period");
-static constexpr int32_t kTop = int32_t(kPeriodTicks / 2u);
-static constexpr int32_t kOff = kTop + 1;   /* a compare value never reached */
+constexpr uint32_t kAdcSmpr15 = 1U;
+constexpr uint32_t kAdcSmpr480 = 7U;
 
-static constexpr float kPwmPeriodS = 1.0f / float(BOARD_PWM_FREQUENCY_HZ);
-static constexpr float kTs = float(BOARD_CONTROL_DIV) * kPwmPeriodS;
+constexpr uint32_t kPeriodTicks = kDriveTimHz / BOARD_PWM_FREQUENCY_HZ;
+static_assert(kPeriodTicks * BOARD_PWM_FREQUENCY_HZ == kDriveTimHz &&
+                  !(kPeriodTicks & 1U),
+              "a whole, even number of ticks per period");
+constexpr int32_t kTop = static_cast<int32_t>(kPeriodTicks / 2U);
+constexpr int32_t kOff = kTop + 1;  // a compare value never reached
 
-/*
-Dead time in units of tDTS = 2 / 180 MHz (CKD = 2), below 128 so the
-generator counts linearly. (The old code counted it in the 45 MHz counter
-clock, so the board ran with a quarter of the 800 ns it meant to.)
-*/
-static constexpr uint32_t kDeadTimeDts =
-    uint32_t((uint64_t(BOARD_DEAD_TIME_NS) * (DRIVE_TIM_CLK_HZ / 2u) +
-              500000000u) / 1000000000u);
-static_assert(kDeadTimeDts < 128u, "dead time in the generator's linear range");
+constexpr float kPwmPeriodS = 1.0f / static_cast<float>(BOARD_PWM_FREQUENCY_HZ);
+constexpr float kTs = static_cast<float>(BOARD_CONTROL_DIV) * kPwmPeriodS;
 
-/*
-The longest duty phases A and B may have: the low side must be on, after
-the dead time and the settling, before the sample just after the peak, and
-stay on to its end (2 ADC cycles of trigger latency, 15 of sampling)
-*/
-static constexpr int32_t kDeadTicks =
-    int32_t((uint64_t(BOARD_DEAD_TIME_NS) * DRIVE_TIM_HZ + 999999999u) /
-            1000000000u);
-static constexpr int32_t kSettleTicks =
-    int32_t((uint64_t(BOARD_SHUNT_SETTLING_NS) * DRIVE_TIM_HZ + 999999999u) /
-            1000000000u);
-static constexpr int32_t kSampleTicks =
-    int32_t((uint64_t(17u) * DRIVE_TIM_HZ + DRIVE_ADC_HZ - 1u) / DRIVE_ADC_HZ);
-static constexpr int32_t kMaxAbTicks =
+// Dead time in units of tDTS = 2 / 180 MHz (CKD = 2), below 128 so the
+// generator counts linearly.
+constexpr uint32_t kDeadTimeDts = static_cast<uint32_t>(
+    (static_cast<uint64_t>(BOARD_DEAD_TIME_NS) * (kDriveTimClkHz / 2U) +
+     500000000U) /
+    1000000000U);
+static_assert(kDeadTimeDts < 128U, "dead time in the generator's linear range");
+
+constexpr int32_t kDeadTicks = static_cast<int32_t>(
+    (static_cast<uint64_t>(BOARD_DEAD_TIME_NS) * kDriveTimHz + 999999999U) /
+    1000000000U);
+constexpr int32_t kSettleTicks = static_cast<int32_t>(
+    (static_cast<uint64_t>(BOARD_SHUNT_SETTLING_NS) * kDriveTimHz +
+     999999999U) /
+    1000000000U);
+constexpr int32_t kSampleTicks = static_cast<int32_t>(
+    (static_cast<uint64_t>(17U) * kDriveTimHz + kDriveAdcHz - 1U) /
+    kDriveAdcHz);
+constexpr int32_t kMaxAbTicks =
     std::min(kTop + 1 - kDeadTicks - kSettleTicks, kTop - 1 - kSampleTicks);
 
-static constexpr float kAmpsPerLsb =
+constexpr float kAmpsPerLsb =
     BOARD_ADC_VREF_V / 4096.0f * BOARD_CURRENT_A_PER_V;
-static constexpr float kVoltsPerLsb =
-    BOARD_ADC_VREF_V / 4096.0f * BOARD_VBUS_V_PER_V;
-static constexpr float kVbusAlpha = kTs / 0.5e-3f;
+constexpr float kVoltsPerLsb = BOARD_ADC_VREF_V / 4096.0f * BOARD_VBUS_V_PER_V;
+constexpr float kVbusAlpha = kTs / 0.5e-3f;
 
 #ifdef BOARD_PHASE_CURRENT_TRIP_A
-static constexpr int32_t kTripLsb =
-    int32_t(BOARD_PHASE_CURRENT_TRIP_A / kAmpsPerLsb);
+constexpr int32_t kTripLsb =
+    static_cast<int32_t>(BOARD_PHASE_CURRENT_TRIP_A / kAmpsPerLsb);
 #endif
 
-static constexpr struct modulator_config_t kModulator =
-    drive_board_modulator(float(kTop), kPwmPeriodS);
-static constexpr uint32_t kWakeSteps = drive_wake_steps(kTs);
+constexpr struct modulator_config_t kModulator =
+    drive_board_modulator(static_cast<float>(kTop), kPwmPeriodS);
+constexpr uint32_t kWakeSteps = drive_wake_steps(kTs);
 
-
-/*
-Control interrupt state, in one block so that the interrupt reaches all of
-it from one address, with its scale factors (from RAM, not the flash
-literal pool)
-*/
-static struct drive_isr_t {
-    MotorControl* core;
-    float amps_per_lsb;           /* kAmpsPerLsb */
-    float beta_amps_per_lsb;      /* and / sqrt(3), for i_a + 2 i_b */
-    float volts_per_lsb;          /* kVoltsPerLsb */
-    float vbus_alpha;             /* kVbusAlpha */
-    struct drive_bridge_state_t bridge;
-    float vbus_v;
-    float inv_vbus;               /* 1 / max(vbus_v, 1), from the last step */
-    uint32_t pending_fault;       /* from the trip, for the next step */
-    volatile uint32_t overruns;
-    volatile uint32_t cycles_max;
+struct drive_isr_t {
+  MotorControl* core;
+  float amps_per_lsb;       // kAmpsPerLsb
+  float beta_amps_per_lsb;  // and / sqrt(3), for i_a + 2 i_b
+  float volts_per_lsb;      // kVoltsPerLsb
+  float vbus_alpha;         // kVbusAlpha
+  struct drive_bridge_state_t bridge;
+  float vbus_v;
+  float inv_vbus;          // 1 / max(vbus_v, 1), from the last step
+  uint32_t pending_fault;  // from the trip, for the next step
+  volatile uint32_t overruns;
+  volatile uint32_t cycles_max;
 } isr_;
 
-/* Main loop state */
-static float temp_degc_;
+float temp_degc_;
 
-
-static inline void drive_outputs_(bool on) {
-    TIM1->BDTR = kDeadTimeDts | (on ? TIM_BDTR_MOE : 0u);
+inline void drive_outputs_(bool on) {
+  TIM1->BDTR = kDeadTimeDts | (on ? TIM_BDTR_MOE : 0U);
 }
 
-
-void drive_limits(struct control_limits_t& out) {
-    drive_board_limits(out, kTs, kPwmPeriodS,
-                       std::min(0.95f, float(kMaxAbTicks) / float(kTop)));
-}
-
-
-void drive_emergency_off(void) {
-    drive_outputs_(false);
-    board_gate_enable(false);
-}
-
-
-uint32_t drive_overruns(void) {
-    return isr_.overruns;
-}
-
-
-uint32_t drive_cycles_max(void) {
-    return isr_.cycles_max;
-}
-
-
-uint32_t drive_gate_awake(void) {
-    return drive_bridge_awake(isr_.bridge);
-}
-
-
-/* Keep A and B within kMaxAbTicks, moving the common mode first */
-static inline void drive_limit_ab_(uint16_t t[3]) {
-    const int32_t over = int32_t(std::max(t[0], t[1])) - kMaxAbTicks;
-    if (over > 0) {
-        const int32_t shift =
-            std::min(over, int32_t(std::min(t[0], std::min(t[1], t[2]))));
-        for (uint32_t p = 0; p < 3u; p++) {
-            t[p] = uint16_t(t[p] - shift);
-        }
-        t[0] = uint16_t(std::min(int32_t(t[0]), kMaxAbTicks));
-        t[1] = uint16_t(std::min(int32_t(t[1]), kMaxAbTicks));
+inline void drive_limit_ab_(uint16_t t[3]) {
+  const int32_t over = static_cast<int32_t>(std::max(t[0], t[1])) - kMaxAbTicks;
+  if (over > 0) {
+    const int32_t shift = std::min(
+        over, static_cast<int32_t>(std::min(t[0], std::min(t[1], t[2]))));
+    for (uint32_t p = 0; p < 3U; p++) {
+      t[p] = static_cast<uint16_t>(t[p] - shift);
     }
+    t[0] = static_cast<uint16_t>(
+        std::min(static_cast<int32_t>(t[0]), kMaxAbTicks));
+    t[1] = static_cast<uint16_t>(
+        std::min(static_cast<int32_t>(t[1]), kMaxAbTicks));
+  }
 }
 
-
-/* Compare value for a duty: 100 % above TOP, not one tick short of it */
-static inline uint32_t drive_compare_(uint16_t ticks) {
-    return int32_t(ticks) >= kTop ? uint32_t(kOff) : uint32_t(ticks);
+inline uint32_t drive_compare_(uint16_t ticks) {
+  return static_cast<int32_t>(ticks) >= kTop ? static_cast<uint32_t>(kOff)
+                                             : static_cast<uint32_t>(ticks);
 }
 
+// The control interrupt: ADC1 end of injected conversion, every PWM period.
+void stm32_adc(void) {
+  struct drive_isr_t& d = isr_;
+  const uint32_t start = hal_cycles();
 
-/* The control interrupt: ADC1 end of injected conversion, every PWM period */
-extern "C" void stm32_adc(void) {
-    struct drive_isr_t& d = isr_;
-    const uint32_t start = hal_cycles();
+  const int32_t a = static_cast<int16_t>(ADC1->JDR1);
+  const int32_t b = static_cast<int16_t>(ADC2->JDR1);
+  const uint32_t vbus_lsb = ADC3->JDR1;
+  ADC1->SR = ~ADC_SR_JEOC;
 
-    const int32_t a = int16_t(ADC1->JDR1);
-    const int32_t b = int16_t(ADC2->JDR1);
-    const uint32_t vbus_lsb = ADC3->JDR1;
-    ADC1->SR = ~ADC_SR_JEOC;
-
-    const bool step = TIM1->SR & TIM_SR_UIF;
-    if (LIKELY(step)) {
-        TIM1->SR = ~TIM_SR_UIF;
-    }
+  const bool step = (TIM1->SR & TIM_SR_UIF) != 0U;
+  if (LIKELY(step)) {
+    TIM1->SR = ~TIM_SR_UIF;
+  }
 
 #ifdef BOARD_PHASE_CURRENT_TRIP_A
-    if (UNLIKELY(protection_phase_overcurrent_lsb(a, b, kTripLsb))) {
-        drive_outputs_(false);
-        d.bridge.outputs_on = false;
-        d.pending_fault = CONTROL_FAULT_PHASE_OVERCURRENT;
-    }
+  if (UNLIKELY(protection_phase_overcurrent_lsb(a, b, kTripLsb))) {
+    drive_outputs_(false);
+    d.bridge.outputs_on = false;
+    d.pending_fault = CONTROL_FAULT_PHASE_OVERCURRENT;
+  }
 #endif
 
-    if (UNLIKELY(!step)) {
-        return;
+  if (UNLIKELY(!step)) {
+    return;
+  }
+
+  struct drive_sample_t in;
+  in.i_ab_a[0] = static_cast<float>(a) * d.amps_per_lsb;
+  in.i_ab_a[1] = static_cast<float>(a + 2 * b) * d.beta_amps_per_lsb;
+  d.vbus_v += (static_cast<float>(vbus_lsb) * d.volts_per_lsb - d.vbus_v) *
+              d.vbus_alpha;
+  in.vbus_v = d.vbus_v;
+  in.fault = d.pending_fault;
+  d.pending_fault = 0U;
+  in.bridge_ready = drive_bridge_ready(d.bridge);
+
+  struct drive_output_t out;
+  d.core->step(in, out);
+
+  struct modulator_output_t m;
+  if (LIKELY(drive_bridge_apply(d.bridge, out.bridge, kWakeSteps,
+                                [](bool on) { drive_outputs_(on); }))) {
+    modulator_update(kModulator, out.v_ab_v, out.i_ab_a, d.inv_vbus, m);
+    drive_limit_ab_(m.ticks);
+  } else {
+    m.ticks[0] = m.ticks[1] = m.ticks[2] = static_cast<uint16_t>(kTop / 2);
+  }
+
+  TIM1->CCR1 = drive_compare_(m.ticks[0]);
+  TIM1->CCR2 = drive_compare_(m.ticks[1]);
+  TIM1->CCR3 = drive_compare_(m.ticks[2]);
+
+  if (UNLIKELY((TIM1->SR & TIM_SR_UIF) != 0U)) {
+    d.overruns = d.overruns + 1U;
+  }
+
+  d.core->finish();
+  d.inv_vbus = 1.0f / std::max(d.vbus_v, 1.0f);
+
+  const uint32_t cycles = hal_cycles() - start;
+  if (cycles > d.cycles_max) {
+    d.cycles_max = cycles;
+  }
+}
+
+void drive_init_timer_(void) {
+  // Centre-aligned mode 1; dead time clock 2 / CK_INT (CKD = 0b01).
+  TIM1->CR1 = TIM_CR1_CMS_0 | TIM_CR1_CKD_0;
+  TIM1->PSC = kDriveTimPsc - 1U;
+  TIM1->ARR = static_cast<uint32_t>(kTop);
+  TIM1->RCR = 2U * BOARD_CONTROL_DIV - 1U;
+
+  TIM1->CCMR1 = TIM_CCMR1_OC1PE | (6U << TIM_CCMR1_OC1M_Pos) | TIM_CCMR1_OC2PE |
+                (6U << TIM_CCMR1_OC2M_Pos);
+  TIM1->CCMR2 = TIM_CCMR2_OC3PE | (6U << TIM_CCMR2_OC3M_Pos) | TIM_CCMR2_OC4PE |
+                (6U << TIM_CCMR2_OC4M_Pos);
+
+  TIM1->CCR1 = static_cast<uint32_t>(kTop / 2);
+  TIM1->CCR2 = static_cast<uint32_t>(kTop / 2);
+  TIM1->CCR3 = static_cast<uint32_t>(kTop / 2);
+  TIM1->CCR4 = static_cast<uint32_t>(kTop - 1);
+
+  TIM1->CCER = TIM_CCER_CC1E | TIM_CCER_CC1NE | TIM_CCER_CC2E | TIM_CCER_CC2NE |
+               TIM_CCER_CC3E | TIM_CCER_CC3NE | TIM_CCER_CC4E;
+  drive_outputs_(false);
+  TIM1->CR2 = 2U << TIM_CR2_MMS_Pos;
+
+  TIM1->CR1 |= TIM_CR1_CEN;
+  TIM1->EGR = TIM_EGR_UG;
+  TIM1->SR = ~TIM_SR_UIF;
+}
+
+void drive_init_adc_(void) {
+  // PCLK2 / 4; temperature sensor on; independent until configured.
+  ADC123_COMMON->CCR = ADC_CCR_ADCPRE_0 | ADC_CCR_TSVREFE;
+
+  ADC1->CR1 = 0U;
+  ADC2->CR1 = 0U;
+  ADC3->CR1 = 0U;
+
+  // ADC1 starts the injected group for all three (T1CC4 = 0); trigger off yet.
+  ADC1->CR2 = 0U;
+
+  const uint32_t smpr1 = (kAdcSmpr15 << ADC_SMPR1_SMP11_Pos) |
+                         (kAdcSmpr15 << ADC_SMPR1_SMP12_Pos) |
+                         (kAdcSmpr15 << ADC_SMPR1_SMP13_Pos);
+  static_assert(
+      BOARD_ADC_PHASE_A_CHANNEL >= 11U && BOARD_ADC_PHASE_A_CHANNEL <= 13U &&
+          BOARD_ADC_PHASE_B_CHANNEL >= 11U &&
+          BOARD_ADC_PHASE_B_CHANNEL <= 13U && BOARD_ADC_VBUS_CHANNEL >= 11U &&
+          BOARD_ADC_VBUS_CHANNEL <= 13U,
+      "channels 11-13 (SMPR1)");
+  // Channel 18 is SMP18 at bits 24-26.
+  ADC1->SMPR1 = smpr1 | (kAdcSmpr480 << ADC_SMPR1_SMP18_Pos);
+  ADC2->SMPR1 = smpr1;
+  ADC3->SMPR1 = smpr1;
+
+  // Regular (ADC1): temperature sensor, one conversion.
+  ADC1->SQR1 = 0U;
+  ADC1->SQR3 = kDriveAdcTempChannel << ADC_SQR3_SQ1_Pos;
+
+  // Injected: one conversion each (JL = 0 converts JSQ4).
+  ADC1->JSQR = BOARD_ADC_PHASE_A_CHANNEL << ADC_JSQR_JSQ4_Pos;
+  ADC2->JSQR = BOARD_ADC_PHASE_B_CHANNEL << ADC_JSQR_JSQ4_Pos;
+  ADC3->JSQR = BOARD_ADC_VBUS_CHANNEL << ADC_JSQR_JSQ4_Pos;
+
+  ADC1->CR2 |= ADC_CR2_ADON;
+  ADC2->CR2 |= ADC_CR2_ADON;
+  ADC3->CR2 |= ADC_CR2_ADON;
+  mucore::platform::delay_us(10U);
+
+  // Triple injected simultaneous mode (0x15), once configured.
+  ADC123_COMMON->CCR |= 0x15U << ADC_CCR_MULTI_Pos;
+}
+
+float drive_temperature_raw_(void) {
+  // Calibration at 30 and 110 degC, 3.3 V (STM32F446 datasheet).
+  const float cal_30 = static_cast<float>(
+      *reinterpret_cast<const volatile uint16_t*>(0x1FFF7A2CU));
+  const float cal_110 = static_cast<float>(
+      *reinterpret_cast<const volatile uint16_t*>(0x1FFF7A2EU));
+  const float raw = static_cast<float>(ADC1->DR & 0xFFFU);
+  ADC1->CR2 |= ADC_CR2_SWSTART;
+  return 30.0f + (raw - cal_30) * (80.0f / (cal_110 - cal_30));
+}
+
+void drive_calibrate_(void) {
+  uint32_t sum[3] = {0U, 0U, 0U};
+
+  for (uint32_t k = 0; k < 4096U; k++) {
+    ADC1->SR = ~ADC_SR_JEOC;
+    ADC1->CR2 |= ADC_CR2_JSWSTART;
+    while ((ADC1->SR & ADC_SR_JEOC) == 0U) {
     }
+    sum[0] += ADC1->JDR1;
+    sum[1] += ADC2->JDR1;
+    sum[2] += ADC3->JDR1;
+  }
+  ADC1->SR = ~ADC_SR_JEOC;
 
-    struct drive_sample_t in;
-    in.i_ab_a[0] = float(a) * d.amps_per_lsb;
-    in.i_ab_a[1] = float(a + 2 * b) * d.beta_amps_per_lsb;
-    d.vbus_v += (float(vbus_lsb) * d.volts_per_lsb - d.vbus_v) * d.vbus_alpha;
-    in.vbus_v = d.vbus_v;
-    in.fault = d.pending_fault;
-    d.pending_fault = 0u;
-    in.bridge_ready = drive_bridge_ready(d.bridge);
+  ADC1->JOFR1 = (sum[0] + 2048U) >> 12U;
+  ADC2->JOFR1 = (sum[1] + 2048U) >> 12U;
+  isr_.vbus_v = static_cast<float>(sum[2]) * (kVoltsPerLsb / 4096.0f);
+  isr_.inv_vbus = 1.0f / std::max(isr_.vbus_v, 1.0f);
 
-    struct drive_output_t out;
-    d.core->step(in, out);
-
-    struct modulator_output_t m;
-    if (LIKELY(drive_bridge_apply(d.bridge, out.bridge, kWakeSteps,
-                                  [](bool on) { drive_outputs_(on); }))) {
-        modulator_update(kModulator, out.v_ab_v, out.i_ab_a, d.inv_vbus, m);
-        drive_limit_ab_(m.ticks);
-    } else {
-        m.ticks[0] = m.ticks[1] = m.ticks[2] = uint16_t(kTop / 2);
-    }
-
-    TIM1->CCR1 = drive_compare_(m.ticks[0]);
-    TIM1->CCR2 = drive_compare_(m.ticks[1]);
-    TIM1->CCR3 = drive_compare_(m.ticks[2]);
-
-    if (UNLIKELY(TIM1->SR & TIM_SR_UIF)) {
-        d.overruns = d.overruns + 1u;
-    }
-
-    /* The rest of the step, which does not change the output (inline too) */
-    d.core->finish();
-    /* The modulator's scale for the next step, off the path to the duties */
-    d.inv_vbus = 1.0f / std::max(d.vbus_v, 1.0f);
-
-    const uint32_t cycles = hal_cycles() - start;
-    if (cycles > d.cycles_max) {
-        d.cycles_max = cycles;
-    }
+  ADC1->CR2 |= ADC_CR2_SWSTART;
+  while ((ADC1->SR & ADC_SR_EOC) == 0U) {
+  }
+  temp_degc_ = drive_temperature_raw_();
 }
 
+}  // namespace
 
-static void drive_delay_us_(uint32_t us) {
-    const uint32_t start = hal_cycles();
-    while (hal_cycles() - start < us * (STM32_HCLK_HZ / 1000000u));
+void drive_limits(struct control_limits_t& out) {
+  drive_board_limits(out, kTs, kPwmPeriodS,
+                     std::min(0.95f, static_cast<float>(kMaxAbTicks) /
+                                         static_cast<float>(kTop)));
 }
 
-
-static void drive_init_timer_(void) {
-    /* Centre-aligned mode 1; dead time clock 2 / CK_INT */
-    TIM1->CR1 = TIM_CR1_CMS_0 | TIM_CR1_CKD_0;
-    TIM1->PSC = DRIVE_TIM_PSC - 1u;
-    TIM1->ARR = uint32_t(kTop);
-    TIM1->RCR = 2u * BOARD_CONTROL_DIV - 1u;
-
-    TIM1->CCMR1 = TIM_CCMR1_OC1PE | (kOcPwm1 << TIM_CCMR1_OC1M_Pos) | TIM_CCMR1_OC2PE | (kOcPwm1 << TIM_CCMR1_OC2M_Pos);
-    TIM1->CCMR2 = TIM_CCMR2_OC3PE | (kOcPwm1 << TIM_CCMR2_OC3M_Pos) | TIM_CCMR2_OC4PE | (kOcPwm1 << TIM_CCMR2_OC4M_Pos);
-
-    TIM1->CCR1 = uint32_t(kTop / 2);
-    TIM1->CCR2 = uint32_t(kTop / 2);
-    TIM1->CCR3 = uint32_t(kTop / 2);
-    TIM1->CCR4 = uint32_t(kTop - 1);
-
-    /*
-    High and low outputs enabled, active high; MOE off, so the timer does
-    not drive them (OSSI = 0) until the bridge is switched on. OC4 makes the
-    ADC trigger only.
-    */
-    TIM1->CCER = TIM_CCER_CC1E | TIM_CCER_CC1NE | TIM_CCER_CC2E | TIM_CCER_CC2NE | TIM_CCER_CC3E | TIM_CCER_CC3NE | TIM_CCER_CC4E;
-    drive_outputs_(false);
-    TIM1->CR2 = TIM_CR2_MMS_1;
-
-    /* Start, then re-initialise so every UEV comes at the trough */
-    TIM1->CR1 |= TIM_CR1_CEN;
-    TIM1->EGR = TIM_EGR_UG;
-    TIM1->SR = ~TIM_SR_UIF;
+void drive_emergency_off(void) {
+  drive_outputs_(false);
+  board_gate_enable(false);
 }
 
+uint32_t drive_overruns(void) { return isr_.overruns; }
 
-static void drive_init_adc_(void) {
-    /* PCLK2 / 4; the temperature sensor on; independent until configured */
-    ADC123_COMMON->CCR = ADC_CCR_ADCPRE_0 | ADC_CCR_TSVREFE;
+uint32_t drive_cycles_max(void) { return isr_.cycles_max; }
 
-    /* RES 0: 12 bits */
-    ADC1->CR1 = 0u;
-    ADC2->CR1 = 0u;
-    ADC3->CR1 = 0u;
-
-    /* ADC1 starts the injected group for all three; no trigger yet */
-    ADC1->CR2 = 0u;                             /* JEXTSEL 0: TIM1 CC4; JEXTEN 0: none */
-
-    /*
-    15 cycles for the shunts and the bus (simultaneous conversions sample
-    together); 480 for the temperature sensor, which needs 10 us
-    */
-    const uint32_t smpr1 = (kSmp15 << ADC_SMPR1_SMP11_Pos) |
-                           (kSmp15 << ADC_SMPR1_SMP12_Pos) |
-                           (kSmp15 << ADC_SMPR1_SMP13_Pos);
-    static_assert(BOARD_ADC_PHASE_A_CHANNEL >= 11u &&
-                  BOARD_ADC_PHASE_A_CHANNEL <= 13u &&
-                  BOARD_ADC_PHASE_B_CHANNEL >= 11u &&
-                  BOARD_ADC_PHASE_B_CHANNEL <= 13u &&
-                  BOARD_ADC_VBUS_CHANNEL >= 11u &&
-                  BOARD_ADC_VBUS_CHANNEL <= 13u, "channels 11-13 (SMPR1)");
-    ADC1->SMPR1 = smpr1 | (kSmp480 << ADC_SMPR1_SMP18_Pos);
-    ADC2->SMPR1 = smpr1;
-    ADC3->SMPR1 = smpr1;
-
-    /* Regular (ADC1): the temperature sensor, one conversion */
-    ADC1->SQR1 = 0u;
-    ADC1->SQR3 = DRIVE_ADC_TEMP_CHANNEL << ADC_SQR3_SQ1_Pos;
-
-    /* Injected: one conversion each (JL = 0 converts JSQ4) */
-    ADC1->JSQR = BOARD_ADC_PHASE_A_CHANNEL << ADC_JSQR_JSQ4_Pos;
-    ADC2->JSQR = BOARD_ADC_PHASE_B_CHANNEL << ADC_JSQR_JSQ4_Pos;
-    ADC3->JSQR = BOARD_ADC_VBUS_CHANNEL << ADC_JSQR_JSQ4_Pos;
-
-    ADC1->CR2 |= ADC_CR2_ADON;
-    ADC2->CR2 |= ADC_CR2_ADON;
-    ADC3->CR2 |= ADC_CR2_ADON;
-    drive_delay_us_(10u);
-
-    /* Triple injected simultaneous mode, once configured */
-    ADC123_COMMON->CCR |= 0x15u << ADC_CCR_MULTI_Pos;   /* triple: injected simultaneous */
-}
-
-
-static float drive_temperature_raw_(void) {
-    /* Calibration at 30 and 110 degC, 3.3 V (STM32F446 datasheet) */
-    const float cal_30 = float(*(volatile const uint16_t*)0x1FFF7A2Cu);
-    const float cal_110 = float(*(volatile const uint16_t*)0x1FFF7A2Eu);
-    const float raw = float(ADC1->DR & 0xFFFu);
-    ADC1->CR2 |= ADC_CR2_SWSTART;
-    return 30.0f + (raw - cal_30) * (80.0f / (cal_110 - cal_30));
-}
-
+uint32_t drive_gate_awake(void) { return drive_bridge_awake(isr_.bridge); }
 
 float drive_temperature_degc(void) {
-    if (ADC1->SR & ADC_SR_EOC) {
-        temp_degc_ += (drive_temperature_raw_() - temp_degc_) * (1.0f / 64.0f);
-    }
-    return temp_degc_;
+  if ((ADC1->SR & ADC_SR_EOC) != 0U) {
+    temp_degc_ += (drive_temperature_raw_() - temp_degc_) * (1.0f / 64.0f);
+  }
+  return temp_degc_;
 }
-
-
-/*
-Offsets: 4096 software-triggered conversions with the bridge off (about
-6 ms), averaged into the injected offset registers, so the shunt results
-are signed and centred on zero
-*/
-static void drive_calibrate_(void) {
-    uint32_t sum[3] = {0u, 0u, 0u};
-
-    for (uint32_t k = 0; k < 4096u; k++) {
-        ADC1->SR = ~ADC_SR_JEOC;
-        ADC1->CR2 |= ADC_CR2_JSWSTART;
-        while (!(ADC1->SR & ADC_SR_JEOC));
-        sum[0] += ADC1->JDR1;
-        sum[1] += ADC2->JDR1;
-        sum[2] += ADC3->JDR1;
-    }
-    ADC1->SR = ~ADC_SR_JEOC;
-
-    ADC1->JOFR1 = (sum[0] + 2048u) >> 12u;
-    ADC2->JOFR1 = (sum[1] + 2048u) >> 12u;
-    isr_.vbus_v = float(sum[2]) * (kVoltsPerLsb / 4096.0f);
-    isr_.inv_vbus = 1.0f / std::max(isr_.vbus_v, 1.0f);
-
-    ADC1->CR2 |= ADC_CR2_SWSTART;
-    while (!(ADC1->SR & ADC_SR_EOC));
-    temp_degc_ = drive_temperature_raw_();
-}
-
 
 void drive_start(MotorControl& core) {
-    isr_.core = &core;
-    isr_.amps_per_lsb = kAmpsPerLsb;
-    isr_.beta_amps_per_lsb = float(BOARD_ADC_VREF_V / 4096.0 *
-                                   BOARD_CURRENT_A_PER_V / 1.7320508075688772);
-    isr_.volts_per_lsb = kVoltsPerLsb;
-    isr_.vbus_alpha = kVbusAlpha;
-    isr_.pending_fault = 0u;
-    isr_.overruns = 0u;
-    isr_.cycles_max = 0u;
-    drive_bridge_init(isr_.bridge, true);
+  isr_.core = &core;
+  isr_.amps_per_lsb = kAmpsPerLsb;
+  isr_.beta_amps_per_lsb = static_cast<float>(
+      static_cast<double>(BOARD_ADC_VREF_V) / 4096.0 *
+      static_cast<double>(BOARD_CURRENT_A_PER_V) / 1.7320508075688772);
+  isr_.volts_per_lsb = kVoltsPerLsb;
+  isr_.vbus_alpha = kVbusAlpha;
+  isr_.pending_fault = 0U;
+  isr_.overruns = 0U;
+  isr_.cycles_max = 0U;
+  drive_bridge_init(isr_.bridge, true);
 
-    drive_init_timer_();
-    drive_init_adc_();
+  drive_init_timer_();
+  drive_init_adc_();
 
-    /* The gate driver awake (its amplifiers too), and configured */
-    board_gate_enable(true);
-    drive_delay_us_(BOARD_GATE_START_US);
-    board_gate_init();
+  board_gate_enable(true);
+  mucore::platform::delay_us(BOARD_GATE_START_US);
+  board_gate_init();
 
-    drive_calibrate_();
-    if (BOARD_GATE_OFF_TO_COAST) {
-        board_gate_enable(false);
-        isr_.bridge.gate_on = false;
-    }
+  drive_calibrate_();
+  if (BOARD_GATE_OFF_TO_COAST) {
+    board_gate_enable(false);
+    isr_.bridge.gate_on = false;
+  }
 
-    /* Hardware triggers from TIM1 OC4 from now on, the interrupt at each */
-    ADC1->CR1 |= ADC_CR1_JEOCIE;
-    NVIC_SetPriority(STM32_IRQ_DRIVE, NVIC_PRIORITY_HIGHEST);
-    NVIC_EnableIRQ(STM32_IRQ_DRIVE);
-    TIM1->SR = ~TIM_SR_UIF;
-    ADC1->CR2 |= ADC_CR2_JEXTEN_0;
+  // Hardware triggers from TIM1 OC4 from now on, at NVIC priority 0.
+  ADC1->CR1 |= ADC_CR1_JEOCIE;
+  mucore::irq::attach(ADC_IRQn, stm32_adc, 0U);
+  TIM1->SR = ~TIM_SR_UIF;
+  ADC1->CR2 |= ADC_CR2_JEXTEN_0;
 }

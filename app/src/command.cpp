@@ -22,23 +22,21 @@ SOFTWARE.
 
 #include "command.h"
 
-
 void ThrottleCommand::receive(int16_t raw, uint32_t now_ms) {
-    last_ms_ = now_ms;
-    if (raw == 0) {
-        active_ = false;
-        throttle_ = 0.0f;
-    } else {
-        active_ = true;
-        throttle_ = raw > 0 ? float(raw) * float(1.0 / 8191.0) :
-                              float(raw) * float(1.0 / 8192.0);
-    }
+  last_ms_ = now_ms;
+  if (raw == 0) {
+    active_ = false;
+    throttle_ = 0.0f;
+  } else {
+    active_ = true;
+    throttle_ = raw > 0 ? float(raw) * float(1.0 / 8191.0)
+                        : float(raw) * float(1.0 / 8192.0);
+  }
 }
 
-
 void ThrottleCommand::update(uint32_t now_ms) {
-    if (active_ && now_ms - last_ms_ > COMMAND_TIMEOUT_MS) {
-        active_ = false;
-        throttle_ = 0.0f;
-    }
+  if (active_ && now_ms - last_ms_ > COMMAND_TIMEOUT_MS) {
+    active_ = false;
+    throttle_ = 0.0f;
+  }
 }

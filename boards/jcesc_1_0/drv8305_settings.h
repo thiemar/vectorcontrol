@@ -24,7 +24,6 @@ SOFTWARE.
 
 #include "drv8305.h"
 
-
 /*
 ProfiCNC JC-ESC 1.0: drive strength 1000/1250 mA for 880 ns; 3-input PWM,
 88 ns dead time, 1.75 us VDS blanking and deglitch; current sense lines
@@ -40,5 +39,4 @@ inline constexpr struct drv8305_settings_t drv8305_jcesc_1_0_settings = {
     DRV8305_SNS_CLAMP_EN,
     DRV8305_CS_BLANK_500ns | DRV8305_GAIN_CS3_20VpV | DRV8305_GAIN_CS2_20VpV |
         DRV8305_GAIN_CS1_20VpV,
-    DRV8305_VDS_THRES_1175mV | DRV8305_VDS_MODE_SHDN
-};
+    DRV8305_VDS_THRES_1175mV | DRV8305_VDS_MODE_SHDN};

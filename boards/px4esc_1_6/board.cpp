@@ -21,167 +21,126 @@ SOFTWARE.
 */
 
 /*
-PX4ESC 1.6: board_init and the gate driver hooks (power_stage.h). A DRV8302
-with EN_GATE, its overcurrent threshold from DAC1 (OC_ADJ), and two open-
-drain status lines: nFAULT (a latched shutdown, cleared by EN_GATE low) and
-nOCTW (overcurrent or overtemperature warning).
+PX4ESC 1.6 (STM32F446RE): board_init, CAN/flash objects, and gate driver hooks
+(power_stage.h). DRV8302 with EN_GATE, OC_ADJ from DAC1, and open-drain
+nFAULT / nOCTW status lines.
 */
 
 #include <cstdint>
-#include <stm32.h>
+
+#include "cmsis_device.h"
 #include "drive.h"
+#include "mucore/chip/stm32f4/peripherals.hpp"
+#include "mucore/hal/platform.hpp"
 #include "power_stage.h"
 
-/*
-PX4ESC 1.6 board pin definitions - STM32F446RE
+namespace {
 
-PIN   PORT   NUMBER    FUNCTION
-  1      -        -    VBAT
-  2      C       13    GPIN - PWRGD
-  3      C       14    GPIN - OCTW
-  4      C       15    GPIN - FAULT
-  5      H        0    OSC_IN
-  6      H        1    OSC_OUT
-  7      -        -    NRST
-  8      C        0    ADC - TEMP_SENS
-  9      C        1    ADC - VBAT_SENS
- 10      C        2    ADC - CURR_SENS2
- 11      C        3    ADC - CURR_SENS1
- 12      -        -    VSSA
- 13      -        -    VDDA
- 14      A        0    ADC - SENS_A
- 15      A        1    ADC - SENS_B
- 16      A        2    ADC - SENS_C
- 17      A        3    GPIN - RC_PWM
- 18      -        -    VSS
- 19      -        -    VDD
- 20      A        4    GPOUT - OC_ADJ
- 21      A        5    GPOUT - EN_GATE
- 22      A        6    GPOUT - DC_CAL
- 23      A        7    TIM1_CH1N
- 24      C        4    -
- 25      C        5    GPIN - DBG_RX
- 26      B        0    TIM1_CH2N
- 27      B        1    TIM1_CH3N
- 28      B        2    GPOUT - GAIN
- 29      B       10    GPOUT - DBG_TX
- 30      -        -    VCAP1
- 31      -        -    VSS
- 32      -        -    VDD
- 33      B       12    -
- 34      B       13    -
- 35      B       14    -
- 36      B       15    -
- 37      C        6    GPOUT - RPM
- 38      C        7    LED_RED
- 39      C        8    LED_GREEN
- 40      C        9    LED_BLUE
- 41      A        8    TIM1_CH1
- 42      A        9    TIM1_CH2
- 43      A       10    TIM1_CH3
- 44      A       11    USB_DM
- 45      A       12    USB_DP
- 46      A       13    SWDIO - debug access
- 47      -        -    VSS
- 48      -        -    VDD
- 49      A       14    SWCLK - debug access
- 50      A       15    -
- 51      C       10    -
- 52      C       11    -
- 53      C       12    GPIO - TP4
- 54      D        2    GPIO - TP1
- 55      B        3    GPIO - TP2
- 56      B        4    GPIO - TP3
- 57      B        5    CAN2_RX
- 58      B        6    CAN2_TX
- 59      B        7    -
- 60      -        -    BOOT0
- 61      B        8    CAN1_RX
- 62      B        9    CAN1_TX
- 63      -        -    VSS
- 64      -        -    VDD
-*/
+using namespace mucore::stm32f4;
 
-static uint32_t fault_;
+static_assert(BOARD_HSE_HZ == 8000000U,
+              "clock configuration expects an 8 MHz crystal");
 
+// 8 MHz crystal / 4 * 180 / 2 = 180 MHz SYSCLK (Over-Drive, 5 WS),
+// APB1 = 45 MHz, APB2 = 90 MHz.
+constexpr ClockConfig kClockCfg = {
+    8000000U, false, 4U, 180U, 2U, 7U, 2U, 4U, 2U, 5U, true,
+};
+
+constexpr Pin kPinCan1Rx = pin('B', 8, 9);
+constexpr Pin kPinCan1Tx = pin('B', 9, 9);
+
+constexpr Pin kPinTim1Ch1 = pin('A', 8, 1);
+constexpr Pin kPinTim1Ch2 = pin('A', 9, 1);
+constexpr Pin kPinTim1Ch3 = pin('A', 10, 1);
+constexpr Pin kPinTim1Ch1N = pin('A', 7, 1);
+constexpr Pin kPinTim1Ch2N = pin('B', 0, 1);
+constexpr Pin kPinTim1Ch3N = pin('B', 1, 1);
+
+constexpr Pin kPinAdcIa = pin('C', 3);    // ADC1_IN13
+constexpr Pin kPinAdcIb = pin('C', 2);    // ADC2_IN12
+constexpr Pin kPinAdcVbus = pin('C', 1);  // ADC3_IN11
+
+constexpr Pin kPinPwrgd = pin('C', 13);
+constexpr Pin kPinOctw = pin('C', 14);
+constexpr Pin kPinFault = pin('C', 15);
+
+constexpr Pin kPinEnGate = pin('A', 5);
+constexpr Pin kPinDcCal = pin('A', 6);
+constexpr Pin kPinGain = pin('B', 2);
+constexpr Pin kPinOcAdj = pin('A', 4);
+
+BxCan g_can(kPinCan1Rx, kPinCan1Tx);
+// Sectors 1-2 (16 KiB each) at FLASH_PARAM_ADDRESS (0x08004000).
+FlashStorage g_param_flash(FLASH_PARAM_ADDRESS, 1U, 16384U, 2U);
+
+uint32_t g_fault = 0U;
+
+}  // namespace
 
 void board_init(void) {
-    RCC->APB1ENR |= RCC_APB1ENR_CAN1EN | RCC_APB1ENR_DACEN;
-    RCC->APB2ENR |= RCC_APB2ENR_TIM1EN | RCC_APB2ENR_ADC1EN | RCC_APB2ENR_ADC2EN | RCC_APB2ENR_ADC3EN;
+  clock::init(kClockCfg);
+  if (clock::hse_fallback()) {
+    mucore::platform::reset();
+  }
 
-    /* CAN from reset; can_init sets it up at the bootloader's bit rate */
-    RCC->APB1RSTR |= RCC_APB1RSTR_CAN1RST;
-    RCC->APB1RSTR &= ~RCC_APB1RSTR_CAN1RST;
-    gpio_config(GPIO_CAN1_RX);
-    gpio_config(GPIO_CAN1_TX);
+  RCC->APB1ENR |= RCC_APB1ENR_DACEN;
+  RCC->APB2ENR |= RCC_APB2ENR_TIM1EN | RCC_APB2ENR_ADC1EN | RCC_APB2ENR_ADC2EN |
+                  RCC_APB2ENR_ADC3EN;
+  (void)RCC->APB2ENR;
 
-    /*
-    TIM1's high and low outputs: not driven until the drive sets MOE, so the
-    DRV8302's inputs are pulled low (every FET off)
-    */
-    gpio_config(GPIO_TIM1_CH1);
-    gpio_config(GPIO_TIM1_CH2);
-    gpio_config(GPIO_TIM1_CH3);
-    gpio_config(GPIO_TIM1_CH1N);
-    gpio_config(GPIO_TIM1_CH2N);
-    gpio_config(GPIO_TIM1_CH3N);
+  // TIM1 high and low outputs: not driven until the drive sets MOE.
+  gpio::alternate(kPinTim1Ch1, gpio::Pull::none, gpio::Speed::high);
+  gpio::alternate(kPinTim1Ch2, gpio::Pull::none, gpio::Speed::high);
+  gpio::alternate(kPinTim1Ch3, gpio::Pull::none, gpio::Speed::high);
+  gpio::alternate(kPinTim1Ch1N, gpio::Pull::none, gpio::Speed::high);
+  gpio::alternate(kPinTim1Ch2N, gpio::Pull::none, gpio::Speed::high);
+  gpio::alternate(kPinTim1Ch3N, gpio::Pull::none, gpio::Speed::high);
 
-    /* Shunts A (PC3) and B (PC2), and the bus voltage (PC1) */
-    gpio_config(GPIO_ADC1_IN13);
-    gpio_config(GPIO_ADC2_IN12);
-    gpio_config(GPIO_ADC3_IN11);
+  // Shunts A (PC3), B (PC2), and bus voltage (PC1).
+  gpio::analog(kPinAdcIa);
+  gpio::analog(kPinAdcIb);
+  gpio::analog(kPinAdcVbus);
 
-    gpio_config(GPIO_PWRGD);
-    gpio_config(GPIO_OCTW);
-    gpio_config(GPIO_FAULT);
+  gpio::input(kPinPwrgd, gpio::Pull::up);
+  gpio::input(kPinOctw, gpio::Pull::up);
+  gpio::input(kPinFault, gpio::Pull::up);
 
-    /*
-    EN_GATE low until the drive enables it; the amplifiers at 10 V/V (GAIN
-    low), not shorted for calibration (DC_CAL low)
-    */
-    gpio_config(GPIO_EN_GATE);
-    gpio_config(GPIO_DC_CAL);
-    gpio_config(GPIO_GAIN);
+  // EN_GATE low until the drive enables it; amplifiers at 10 V/V (GAIN low),
+  // not shorted for calibration (DC_CAL low).
+  gpio::output(kPinEnGate, false, gpio::Speed::high);
+  gpio::output(kPinDcCal, false, gpio::Speed::high);
+  gpio::output(kPinGain, false, gpio::Speed::high);
 
-    /* OC_ADJ: the DRV8302's VDS overcurrent threshold */
-    gpio_config(GPIO_OC_ADJ);
-    DAC1->CR = DAC_CR_EN1;
-    DAC1->DHR12R1 = uint32_t(BOARD_OC_ADJ_V / BOARD_ADC_VREF_V * 4096.0f + 0.5f);
+  // OC_ADJ: DRV8302 VDS overcurrent threshold via DAC1.
+  gpio::analog(kPinOcAdj);
+  DAC1->CR = DAC_CR_EN1;
+  DAC1->DHR12R1 =
+      static_cast<uint32_t>(BOARD_OC_ADJ_V / BOARD_ADC_VREF_V * 4096.0f + 0.5f);
 }
 
+mucore::hal::CanBus& board_can(void) { return g_can; }
 
-void board_gate_init(void) {
-    fault_ = 0u;
-}
+mucore::hal::FlashStorage& board_param_flash(void) { return g_param_flash; }
 
+void board_gate_init(void) { g_fault = 0U; }
 
-void board_gate_enable(bool on) {
-    gpio_write(GPIO_EN_GATE, on);
-}
+void board_gate_enable(bool on) { gpio::write(kPinEnGate, on); }
 
-
-/* The status lines mean something only while the DRV8302 is awake */
 void board_gate_poll(struct gate_status_t& out) {
-    const uint32_t awake = drive_gate_awake();
-    out.warning = 0u;
-    if (awake) {
-        const bool fault = !gpio_read(GPIO_FAULT);
-        const bool warning = !gpio_read(GPIO_OCTW);
-        if (drive_gate_awake() == awake) {
-            if (fault && !fault_) {
-                fault_ = BOARD_FAULT_DRV8302;
-            }
-            out.warning = warning ? BOARD_WARNING_DRV8302 : 0u;
-        }
+  const uint32_t awake = drive_gate_awake();
+  out.warning = 0U;
+  if (awake != 0U) {
+    const bool fault = !gpio::read(kPinFault);
+    const bool warning = !gpio::read(kPinOctw);
+    if (drive_gate_awake() == awake) {
+      if (fault && g_fault == 0U) {
+        g_fault = BOARD_FAULT_DRV8302;
+      }
+      out.warning = warning ? BOARD_WARNING_DRV8302 : 0U;
     }
-    out.fault = fault_;
+  }
+  out.fault = g_fault;
 }
 
-
-/*
-The shutdown that followed the fault took EN_GATE low, which clears the
-DRV8302's latch; if the fault is still there it shows again once awake
-*/
-void board_gate_clear(void) {
-    fault_ = 0u;
-}
+void board_gate_clear(void) { g_fault = 0U; }

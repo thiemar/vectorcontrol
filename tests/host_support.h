@@ -1,4 +1,5 @@
-// Host stand-ins for the firmware's hardware: the parameter flash (configuration.h).
+// Host stand-ins for the firmware's hardware: the parameter flash
+// (configuration.h).
 #pragma once
 
 #include <cstddef>
@@ -6,7 +7,8 @@
 
 namespace vectorcontrol::test {
 
-// The parameter storage, erased (all 0xFF) at start-up, and the writes made to it.
+// The parameter storage, erased (all 0xFF) at start-up, and the writes made to
+// it.
 inline constexpr size_t kParamStorageSize = 512;
 extern uint8_t param_storage[kParamStorageSize];
 extern int param_storage_writes;

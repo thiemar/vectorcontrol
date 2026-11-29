@@ -20,141 +20,92 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
+#include "hal.h"
 
 #include <cstdint>
 #include <cstring>
-#include <stm32.h>
-#include "hal.h"
-#include "can.h"
-#include "drive.h"
-#include "power_stage.h"
+
+#include "cmsis_device.h"
 #include "configuration.h"
+#include "drive.h"
+#include "mucore/arch/cortex_m/fault.hpp"
+#include "mucore/arch/cortex_m/irq.hpp"
+#include "mucore/hal/interfaces.hpp"
+#include "mucore/hal/platform.hpp"
+#include "power_stage.h"
 
-
-static volatile uint32_t time_ms_;
-
-
-/*
-Every fault handler ends here (app/chip/startup.c): the bridge off, then
-wait for the watchdog to reset the chip.
-*/
-extern "C" void __attribute__((noreturn)) hal_fault_stop(void) {
-    __disable_irq();
-    drive_emergency_off();
-    while (1);
-}
-
-
-/*
-SysTick, every millisecond (systick_start): the clock and nothing else. It used
-to run the gate driver's SPI polling and the ADC housekeeping as well
-(review issue 18); those are the main loop's now.
-*/
-extern "C" void stm32_systick(void) {
-    time_ms_ = time_ms_ + 1u;
-}
-
-
-uint32_t hal_time_ms(void) {
-    return time_ms_;
-}
-
-
-void hal_init(uint32_t can_bitrate) {
-    board_init();
-
-    /* The cycle counter, for the drive's interrupt timing */
-    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-    DWT->CYCCNT = 0;
-    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
-
-    /*
-    CAN at the bit rate the bootloader detected (main.cpp, boot.h); the
-    bootloader reset the peripheral, and board_init enabled its clock and
-    pins.
-    */
-    (void)can_init((int)can_bitrate);
-
-    time_ms_ = 0u;
-    systick_start();
-    __enable_irq();
-}
-
-
-void hal_unique_id(uint8_t out[16]) {
-    /* The unique device ID register (96 bits) */
-    const uint8_t* uid = (const uint8_t*)UID_BASE;
-    for (size_t i = 0; i < 16u; i++) {
-        out[i] = i < 12u ? uid[i] : 0u;
-    }
-}
-
-
-/* The IWDG key register's values */
-static constexpr uint32_t kIwdgReload = 0xaaaau;
-static constexpr uint32_t kIwdgEnable = 0x5555u;    /* write access to PR and RLR */
-static constexpr uint32_t kIwdgStart = 0xccccu;
-
-
-/*
-Independent watchdog, reloading at 312 counts of the divided LSI clock:
-- F302: LSI about 40 kHz (30-50 kHz) / 64, so about 0.5 s (0.4-0.67 s);
-- F446: LSI about 32 kHz (17-47 kHz) / 128, so about 1.25 s (0.85-2.3 s),
-  longer because erasing the 16 KB parameter sector can take up to 0.5 s.
-Once started it cannot be stopped; a system reset (which is how the
-bootloader is entered) turns it off again. It is frozen while the core is
-halted by a debugger.
-*/
-void hal_watchdog_start(void) {
-#if defined(STM32F4)
-    const uint32_t prescaler = 5u; /* LSI / 128 */
+#if defined(STM32F302x8)
+#include "mucore/chip/stm32f3/chip.hpp"
+#elif defined(STM32F446xx)
+#include "mucore/chip/stm32f4/chip.hpp"
 #else
-    const uint32_t prescaler = 4u; /* LSI / 64 */
+#error "Unsupported target MCU for vectorcontrol hal.cpp"
 #endif
 
-    DBGMCU->APB1FZ |= DBGMCU_APB1_FZ_DBG_IWDG_STOP;
-
-    IWDG->KR = kIwdgStart;
-    IWDG->KR = kIwdgEnable;
-    IWDG->PR = prescaler;
-    IWDG->RLR = 312u;
-    /* Wait for the prescaler and reload values to be taken */
-    while (IWDG->SR & (IWDG_SR_PVU | IWDG_SR_RVU));
-    IWDG->KR = kIwdgReload;
+// Invoked by µcore at the start of every Cortex-M fault or unhandled core
+// exception (interrupts masked, valid stack guaranteed) before recording the
+// fault and resetting: immediately drop TIM1 MOE and disable the gate driver.
+extern "C" void mucore_on_fault() {
+  TIM1->BDTR = 0U;
+  drive_emergency_off();
 }
 
-
-void hal_watchdog_kick(void) {
-    IWDG->KR = kIwdgReload;
+extern "C" void __attribute__((noreturn)) hal_fault_stop(void) {
+  __disable_irq();
+  TIM1->BDTR = 0U;
+  drive_emergency_off();
+  for (;;) {
+  }
 }
 
+uint32_t hal_time_ms(void) {
+  return static_cast<uint32_t>(mucore::platform::time_us() / 1000ULL);
+}
+
+void hal_init(uint32_t can_bitrate) {
+  board_init();
+
+#if defined(STM32F302x8)
+  mucore::stm32f3::timebase::init(mucore::irq::prio_device);
+#elif defined(STM32F446xx)
+  mucore::stm32f4::tick::start(mucore::irq::prio_device);
+#endif
+
+  (void)board_can().open(can_bitrate, mucore::hal::CanMode::normal);
+  __enable_irq();
+}
+
+void hal_unique_id(uint8_t out[16]) {
+  std::memset(out, 0, 16);
+  (void)mucore::platform::unique_id(out, 12);
+}
+
+void hal_watchdog_start(void) {
+#if defined(STM32F446xx)
+  // Longer timeout (~1.25 s) because erasing a 16 KiB F4 sector can take
+  // up to 0.5 s.
+  mucore::platform::watchdog_start(1250U);
+#else
+  mucore::platform::watchdog_start(500U);
+#endif
+}
+
+void hal_watchdog_kick(void) { mucore::platform::watchdog_kick(); }
 
 void hal_restart(void) {
-    drive_emergency_off();
-    NVIC_SystemReset();
+  drive_emergency_off();
+  mucore::platform::reset();
 }
 
-
-/*
-Parameter storage (configuration.h): the flash at FLASH_PARAM_ADDRESS, outside
-the region the bootloader writes (boards/<board>/mubl/board.h). The
-supervisor only asks for a write with the bridge off (review issue 19):
-erasing stalls every fetch from flash, the control interrupt's included.
-*/
 const void* configuration_storage(void) {
-    return (const void*)FLASH_PARAM_ADDRESS;
+  return reinterpret_cast<const void*>(FLASH_PARAM_ADDRESS);
 }
-
 
 void configuration_storage_write(const void* data, size_t size) {
-    /*
-    The erase stalls the main loop; give it a full watchdog period. A write
-    that fails part of the way leaves a block whose CRC does not match,
-    which the next load rejects (configuration.cpp).
-    */
-    hal_watchdog_kick();
-    if (flash_erase(FLASH_PARAM_ADDRESS)) {
-        (void)flash_write(FLASH_PARAM_ADDRESS, data, size);
-    }
-    hal_watchdog_kick();
+  hal_watchdog_kick();
+  auto& flash = board_param_flash();
+  if (flash.erase_page(0)) {
+    (void)flash.program(0, 0, static_cast<const uint8_t*>(data), size);
+  }
+  hal_watchdog_kick();
 }

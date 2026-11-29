@@ -23,8 +23,8 @@ SOFTWARE.
 #pragma once
 
 #include <cstdint>
-#include "supervisor.h"
 
+#include "supervisor.h"
 
 /*
 Board hooks for the power stage: implemented by each board
@@ -67,9 +67,17 @@ The board's constants (boards/<board>/board.h):
 and the TIM1 and ADC pins, configured by board_init.
 */
 
+namespace mucore::hal {
+class CanBus;
+class FlashStorage;
+}  // namespace mucore::hal
 
 /* Clocks and pins of the board's peripherals; before anything else */
 void board_init(void);
+
+/* Board's bxCAN controller and persistent parameter flash storage */
+mucore::hal::CanBus& board_can(void);
+mucore::hal::FlashStorage& board_param_flash(void);
 
 /*
 Configure the gate driver (SPI registers, pins), once, with it enabled and
@@ -95,9 +103,10 @@ void board_gate_poll(struct gate_status_t& out);
 /* Clear the latched faults (disarmed, bridge off); main loop */
 void board_gate_clear(void);
 
-
 /* Fault and warning codes of the board's own */
-#define BOARD_FAULT_DRV8302 0x6001u       /* DRV8302 nFAULT */
-#define BOARD_FAULT_GATE_CONFIG 0x6002u   /* gate driver registers did not read back */
-#define BOARD_WARNING_DRV8302 0x6003u     /* DRV8302 nOCTW: overcurrent or
-                                             overtemperature warning */
+#define BOARD_FAULT_DRV8302 0x6001u /* DRV8302 nFAULT */
+#define BOARD_FAULT_GATE_CONFIG \
+  0x6002u /* gate driver registers did not read back */
+#define BOARD_WARNING_DRV8302              \
+  0x6003u /* DRV8302 nOCTW: overcurrent or \
+             overtemperature warning */
