@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake --preset host
+      - name: Build
+        run: cmake --build --preset host -j4
+      - name: Test
+        run: ctest --preset host
+
+  firmware:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [s2740vc_1_0, jcesc_1_0, miniquad_1_0, px4esc_1_6]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true   # third_party/mubl (the bootloader) and the CMSIS headers
+      - name: Install Arm GNU toolchain
+        run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib
+      - name: Configure
+        run: cmake --preset ${{ matrix.board }}
+      - name: Build the application and the bootloader (with the float-only and fault-vector checks)
+        run: cmake --build --preset ${{ matrix.board }} -j4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.board }}
+          path: |
+            build/${{ matrix.board }}/*.elf
+            build/${{ matrix.board }}/*.bin
+            build/${{ matrix.board }}/*.hex
+            build/${{ matrix.board }}/*.apj

@@ -22,8 +22,6 @@ SOFTWARE.
 
 #include <cstdlib>
 #include <cstring>
-#include <up_progmem.h>
-#include <uavcan/data_type.hpp>
 
 #include "configuration.h"
 
@@ -35,21 +33,28 @@ struct flash_param_values_t {
 };
 
 
-volatile flash_param_values_t *flash_param_values =
-    (volatile flash_param_values_t*)FLASH_PARAM_ADDRESS;
+/*
+CRC-64-WE (polynomial 0x42F0E1EBA9EA3693, initial value and final XOR all
+ones), the CRC libuavcan's DataTypeSignatureCRC computes, so parameters saved
+by earlier firmware still load.
+*/
+static uint64_t crc64_we_(const uint8_t* data, size_t length) {
+    uint64_t crc = 0xFFFFFFFFFFFFFFFFull;
+    while (length--) {
+        crc ^= uint64_t(*data++) << 56u;
+        for (size_t i = 0; i < 8u; i++) {
+            crc = (crc & (1ull << 63u)) ? (crc << 1u) ^ 0x42F0E1EBA9EA3693ull
+                                         : crc << 1u;
+        }
+    }
+    return crc ^ 0xFFFFFFFFFFFFFFFFull;
+}
 
 
-__attribute__((section(".app_descriptor"),used))
-volatile struct bootloader_app_descriptor
-flash_app_descriptor = {
-    .signature = 0x3030637365445041L,
-    .image_crc = 0L,
-    .image_size = 0L,
-    .vcs_commit = 0L,
-    .major_version = 0u,
-    .minor_version = 1u,
-    .reserved = {0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu}
-};
+static uint64_t flash_param_crc_(const struct flash_param_values_t& values) {
+    return crc64_we_((const uint8_t*)&values.version,
+                     sizeof(values) - sizeof(values.crc));
+}
 
 
 const static struct param_t param_config_[NUM_PARAMS] = {
@@ -155,22 +160,55 @@ const static struct param_t param_config_[NUM_PARAMS] = {
     deceleration during normal operating modes.
     */
     {PARAM_CONTROL_BRAKING, PARAM_TYPE_FLOAT, "ctl_braking",
-        1.0f, 0.1f, 1.0f}
+        1.0f, 0.1f, 1.0f},
+
+    /*
+    1 to measure mot_rs and mot_ls the next time the motor is armed (with the
+    rotor at rest; a turning rotor is refused with a fault). A successful
+    measurement writes both, sets this to 0 and saves the parameters. After
+    the parameters of earlier firmware, so their blocks still load (with
+    this at 1); new parameters go after it the same way.
+    */
+    {PARAM_MOTOR_IDENTIFY, PARAM_TYPE_INT, "mot_ident",
+        1.0f, 0.0f, 1.0f},
+
+    /*
+    1 for an aircraft: once the motor has run locked for ctl_takeoff_s, no
+    limit stops it until a zero throttle or the command timeout. Bus
+    overvoltage and the phase overcurrent trip are reported and ignored; a
+    stall or a gate driver fault (cleared at once) starts the motor again
+    from a probe, below the minimum bus voltage too; there is no
+    temperature derating. Each shows in NodeStatus as health ERROR, with
+    its code, until the next arm. Applies from the next arm.
+    */
+    {PARAM_CONTROL_FLIGHT_OVERRIDE, PARAM_TYPE_INT, "ctl_flight_override",
+        0.0f, 0.0f, 1.0f},
+
+    /*
+    Takeoff for ctl_flight_override, in seconds: running locked for this
+    long without a break.
+    */
+    {PARAM_CONTROL_TAKEOFF_S, PARAM_TYPE_FLOAT, "ctl_takeoff_s",
+        1.0f, 0.1f, 60.0f}
 };
 
 
 Configuration::Configuration(void) {
     size_t i;
-    uavcan::DataTypeSignatureCRC crc;
-    crc.add((uint8_t*)(FLASH_PARAM_ADDRESS + sizeof(uint64_t)),
-            sizeof(struct flash_param_values_t) - sizeof(uint64_t));
+    struct flash_param_values_t stored;
+    memcpy(&stored, configuration_storage(), sizeof(stored));
 
-    if (crc.get() == flash_param_values->crc &&
-            flash_param_values->version == FLASH_PARAM_VERSION) {
+    static_assert(NUM_PARAMS <= sizeof(stored.values) / sizeof(float),
+                  "The stored block holds 64 values");
+
+    revision_ = 1u;
+    if (flash_param_crc_(stored) == stored.crc &&
+            stored.version == FLASH_PARAM_VERSION) {
         for (i = 0; i < NUM_PARAMS; i++) {
-            if (param_config_[i].min_value <= flash_param_values->values[i] &&
-                flash_param_values->values[i] <= param_config_[i].max_value) {
-                params_[i] = flash_param_values->values[i];
+            /* Values past the end of an older block are erased flash (NaN) */
+            if (param_config_[i].min_value <= stored.values[i] &&
+                stored.values[i] <= param_config_[i].max_value) {
+                params_[i] = stored.values[i];
             } else {
                 params_[i] = param_config_[i].default_value;
             }
@@ -181,23 +219,23 @@ Configuration::Configuration(void) {
 }
 
 
-void Configuration::read_motor_params(struct motor_params_t& params) {
-    params.num_poles = uint32_t(params_[PARAM_MOTOR_NUM_POLES]);
-
-    params.rs_r = params.ls_h = params.phi_v_s_per_rad = 1e-3f;
-
-    params.accel_voltage_v = params_[PARAM_MOTOR_V_ACCEL];
-    params.max_current_a = params_[PARAM_MOTOR_I_MAX];
-    params.max_voltage_v = params_[PARAM_MOTOR_V_MAX];
-}
-
-
 void Configuration::read_control_params(
     struct control_params_t& params
-) {
+) const {
+    params.rs_r = params_[PARAM_MOTOR_RS];
+    params.ls_h = params_[PARAM_MOTOR_LS];
+    params.kv_rpm_per_v = params_[PARAM_MOTOR_KV];
+    params.num_poles = uint32_t(params_[PARAM_MOTOR_NUM_POLES]);
+    params.max_current_a = params_[PARAM_MOTOR_I_MAX];
+    params.max_voltage_v = params_[PARAM_MOTOR_V_MAX];
+    params.accel_voltage_v = params_[PARAM_MOTOR_V_ACCEL];
     params.bandwidth_hz = params_[PARAM_CONTROL_BANDWIDTH];
     params.gain = params_[PARAM_CONTROL_GAIN];
     params.braking_frac = params_[PARAM_CONTROL_BRAKING];
+    params.reverse = params_[PARAM_CONTROL_DIRECTION] != 0.0f;
+    params.identify = params_[PARAM_MOTOR_IDENTIFY] != 0.0f;
+    params.flight_override = params_[PARAM_CONTROL_FLIGHT_OVERRIDE] != 0.0f;
+    params.takeoff_s = params_[PARAM_CONTROL_TAKEOFF_S];
 }
 
 
@@ -259,7 +297,14 @@ bool Configuration::set_param_value_by_index(uint8_t index, float value) {
 
     if (param_config_[index].min_value <= value &&
             value <= param_config_[index].max_value) {
-        params_[index] = value;
+        if (param_config_[index].public_type == PARAM_TYPE_INT) {
+            /* Whole numbers only (the stored value is a float) */
+            value = float(int32_t(value + (value < 0.0f ? -0.5f : 0.5f)));
+        }
+        if (params_[index] != value) {
+            params_[index] = value;
+            revision_++;
+        }
         return true;
     } else {
         return false;
@@ -272,6 +317,7 @@ void Configuration::reset_params(void) {
     for (i = 0; i < NUM_PARAMS; i++) {
         params_[i] = param_config_[i].default_value;
     }
+    revision_++;
 }
 
 
@@ -279,21 +325,14 @@ void Configuration::write_params(void) {
     static_assert(!(sizeof(params_) & 0x3u),
                   "Size of params_ must be a multiple of 4");
 
-    size_t page;
     struct flash_param_values_t new_flash_param_values;
-    uavcan::DataTypeSignatureCRC crc;
 
     memset(&new_flash_param_values, 0xFFu,
            sizeof(struct flash_param_values_t));
     memcpy(new_flash_param_values.values, params_, sizeof(params_));
     new_flash_param_values.version = FLASH_PARAM_VERSION;
+    new_flash_param_values.crc = flash_param_crc_(new_flash_param_values);
 
-    crc.add((uint8_t*)(&new_flash_param_values.version),
-            sizeof(struct flash_param_values_t) - sizeof(uint64_t));
-    new_flash_param_values.crc = crc.get();
-
-    page = up_progmem_getpage((size_t)flash_param_values);
-    up_progmem_erasepage(page);
-    up_progmem_write((size_t)flash_param_values, &new_flash_param_values,
-                     sizeof(struct flash_param_values_t));
+    configuration_storage_write(&new_flash_param_values,
+                                sizeof(new_flash_param_values));
 }

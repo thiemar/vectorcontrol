@@ -36,6 +36,9 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+
 typedef enum {
     CAN_UNKNOWN   = 0,
     CAN_125KBAUD  = 1,
@@ -61,17 +64,32 @@ void can_tx(
     size_t length,
     const uint8_t *message
 );
+/*
+Received frames, in arrival order. The FIFO pending interrupts (priority
+below the control interrupt) drain both bxCAN FIFOs into a queue of
+CAN_RX_QUEUE_LENGTH frames, so a busy main loop no longer loses frames
+behind the hardware's three-deep FIFOs (review issue 12). Main loop only.
+*/
+#define CAN_RX_QUEUE_LENGTH 32u
+
 bool can_rx(
-    uint8_t fifo,
-    uint8_t *filter_id,
     uint32_t *message_id,
     size_t *length,
     uint8_t *message
 );
-void can_set_dtid_filter(
+/* Frames dropped because the queue was full */
+uint32_t can_rx_dropped(void);
+/* An empty transmit mailbox, or -1 if all three are busy */
+int can_free_mailbox(void);
+/* Every transmit mailbox is empty (sent or aborted) */
+bool can_tx_idle(void);
+/*
+Receive extended frames whose 29-bit ID matches `id` in the bits set in
+`mask` into `fifo`, with filter bank `bank`.
+*/
+void can_set_filter(
     uint8_t fifo,
-    uint8_t filter_id,
-    bool is_service,
-    uint16_t dtid,
-    uint8_t node_id
+    uint8_t bank,
+    uint32_t id,
+    uint32_t mask
 );
