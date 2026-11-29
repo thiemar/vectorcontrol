@@ -49,9 +49,11 @@ struct protection_limits_t {
   float temp_derate_floor;
 };
 
+// clang-format off
 #define PROTECTION_LIMITS_FROM_BOARD                                        \
   {BOARD_VBUS_TRIP_V, BOARD_VBUS_REGEN_MAX_V, BOARD_TEMP_DERATE_START_DEGC, \
    BOARD_TEMP_DERATE_END_DEGC, BOARD_TEMP_DERATE_FLOOR}
+// clang-format on
 
 /*
 True if any phase current exceeds the trip level. The third phase is
