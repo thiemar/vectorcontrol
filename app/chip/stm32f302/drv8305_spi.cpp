@@ -30,22 +30,22 @@ One 16-bit frame. The wait is bounded (about 20 us), so a stuck peripheral
 gives a bad reading, which the caller reports, rather than a hang.
 */
 static uint16_t drv8305_spi_frame_(uint16_t frame) {
-    putreg32(getreg32(STM32_SPI3_CR1) | SPI_CR1_SPE, STM32_SPI3_CR1);
+    SPI3->CR1 |= SPI_CR1_SPE;
     gpio_write(GPIO_DRV_CS, false);
 
     /* CS setup before the first clock edge (50 ns minimum) */
     for (volatile uint32_t x = 8u; x != 0u; x--);
 
-    putreg32(frame, STM32_SPI3_DR);
+    SPI3->DR = frame;
 
     const uint32_t done = SPI_SR_TXE | SPI_SR_RXNE;
     const uint32_t mask = SPI_SR_TXE | SPI_SR_RXNE | SPI_SR_BSY;
     uint32_t n = 1000u;
-    while (((getreg32(STM32_SPI3_SR) & mask) != done) && --n);
+    while (((SPI3->SR & mask) != done) && --n);
 
-    const uint16_t result = n ? uint16_t(getreg32(STM32_SPI3_DR)) : 0xFFFFu;
+    const uint16_t result = n ? uint16_t(SPI3->DR) : 0xFFFFu;
 
-    putreg32(getreg32(STM32_SPI3_CR1) & ~SPI_CR1_SPE, STM32_SPI3_CR1);
+    SPI3->CR1 &= ~SPI_CR1_SPE;
     gpio_write(GPIO_DRV_CS, true);
     return result;
 }
@@ -58,9 +58,8 @@ latched on the falling edge (CPHA = 1), at most 10 MHz: PCLK1 / 4 = 9 MHz.
 */
 void drv8305_spi_init(void) {
     gpio_write(GPIO_DRV_CS, true);
-    putreg32(SPI_CR1_BR_PCLKd4 | SPI_CR1_MSTR | SPI_CR1_CPHA | SPI_CR1_SSM |
-             SPI_CR1_SSI, STM32_SPI3_CR1);
-    putreg32(SPI_CR2_FRXTH | SPI_CR2_DS_16BIT, STM32_SPI3_CR2);
+    SPI3->CR1 = SPI_CR1_BR_0 | SPI_CR1_MSTR | SPI_CR1_CPHA | SPI_CR1_SSM | SPI_CR1_SSI;
+    SPI3->CR2 = SPI_CR2_FRXTH | (15u << SPI_CR2_DS_Pos);
 }
 
 

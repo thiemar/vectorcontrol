@@ -70,18 +70,13 @@ PIN   PORT   NUMBER    FUNCTION
 */
 
 void board_init(void) {
-    putreg32(getreg32(STM32_RCC_AHBENR) | RCC_AHBENR_IOPAEN |
-             RCC_AHBENR_IOPBEN | RCC_AHBENR_ADC12EN, STM32_RCC_AHBENR);
-    putreg32(getreg32(STM32_RCC_APB1ENR) | RCC_APB1ENR_CAN1EN |
-             RCC_APB1ENR_DACEN, STM32_RCC_APB1ENR);
-    putreg32(getreg32(STM32_RCC_APB2ENR) | RCC_APB2ENR_TIM1EN |
-             RCC_APB2ENR_SYSCFGEN, STM32_RCC_APB2ENR);
+    RCC->AHBENR |= RCC_AHBENR_GPIOAEN | RCC_AHBENR_GPIOBEN | RCC_AHBENR_ADC1EN;
+    RCC->APB1ENR |= RCC_APB1ENR_CANEN | RCC_APB1ENR_DAC1EN;
+    RCC->APB2ENR |= RCC_APB2ENR_TIM1EN | RCC_APB2ENR_SYSCFGEN;
 
     /* CAN from reset; can_init sets it up at the bootloader's bit rate */
-    putreg32(getreg32(STM32_RCC_APB1RSTR) | RCC_APB1RSTR_CAN1RST,
-             STM32_RCC_APB1RSTR);
-    putreg32(getreg32(STM32_RCC_APB1RSTR) & ~RCC_APB1RSTR_CAN1RST,
-             STM32_RCC_APB1RSTR);
+    RCC->APB1RSTR |= RCC_APB1RSTR_CANRST;
+    RCC->APB1RSTR &= ~RCC_APB1RSTR_CANRST;
     gpio_config(GPIO_CAN_RX);
     gpio_config(GPIO_CAN_TX);
     gpio_config(GPIO_CAN_SILENT);
@@ -101,8 +96,8 @@ void board_init(void) {
 
     /* The shunt amplifiers' reference: DAC1 at mid-scale (1.65 V) */
     gpio_config(GPIO_DAC1_OUT);
-    putreg32(DAC_CR_EN1, STM32_DAC_CR);
-    putreg32(0x800u, STM32_DAC_DHR12R1);
+    DAC1->CR = DAC_CR_EN1;
+    DAC1->DHR12R1 = 0x800u;
 }
 
 

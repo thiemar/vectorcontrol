@@ -39,7 +39,7 @@ Every fault handler ends here (app/chip/startup.c): the bridge off, then
 wait for the watchdog to reset the chip.
 */
 extern "C" void __attribute__((noreturn)) hal_fault_stop(void) {
-    irq_disable();
+    __disable_irq();
     drive_emergency_off();
     while (1);
 }
@@ -77,17 +77,23 @@ void hal_init(uint32_t can_bitrate) {
 
     time_ms_ = 0u;
     systick_start();
-    irq_enable();
+    __enable_irq();
 }
 
 
 void hal_unique_id(uint8_t out[16]) {
     /* The unique device ID register (96 bits) */
-    const uint8_t* uid = (const uint8_t*)STM32_UID_BASE;
+    const uint8_t* uid = (const uint8_t*)UID_BASE;
     for (size_t i = 0; i < 16u; i++) {
         out[i] = i < 12u ? uid[i] : 0u;
     }
 }
+
+
+/* The IWDG key register's values */
+static constexpr uint32_t kIwdgReload = 0xaaaau;
+static constexpr uint32_t kIwdgEnable = 0x5555u;    /* write access to PR and RLR */
+static constexpr uint32_t kIwdgStart = 0xccccu;
 
 
 /*
@@ -100,33 +106,32 @@ bootloader is entered) turns it off again. It is frozen while the core is
 halted by a debugger.
 */
 void hal_watchdog_start(void) {
-#if defined(STM32F446)
+#if defined(STM32F4)
     const uint32_t prescaler = 5u; /* LSI / 128 */
 #else
     const uint32_t prescaler = 4u; /* LSI / 64 */
 #endif
 
-    putreg32(getreg32(STM32_DBGMCU_APB1_FZ) | DBGMCU_APB1_IWDGSTOP,
-             STM32_DBGMCU_APB1_FZ);
+    DBGMCU->APB1FZ |= DBGMCU_APB1_FZ_DBG_IWDG_STOP;
 
-    putreg32(IWDG_KR_KEY_START, STM32_IWDG_KR);
-    putreg32(IWDG_KR_KEY_ENABLE, STM32_IWDG_KR);
-    putreg32(prescaler, STM32_IWDG_PR);
-    putreg32(312u, STM32_IWDG_RLR);
+    IWDG->KR = kIwdgStart;
+    IWDG->KR = kIwdgEnable;
+    IWDG->PR = prescaler;
+    IWDG->RLR = 312u;
     /* Wait for the prescaler and reload values to be taken */
-    while (getreg32(STM32_IWDG_SR) & 0x3u);
-    putreg32(IWDG_KR_KEY_RELOAD, STM32_IWDG_KR);
+    while (IWDG->SR & (IWDG_SR_PVU | IWDG_SR_RVU));
+    IWDG->KR = kIwdgReload;
 }
 
 
 void hal_watchdog_kick(void) {
-    putreg32(IWDG_KR_KEY_RELOAD, STM32_IWDG_KR);
+    IWDG->KR = kIwdgReload;
 }
 
 
 void hal_restart(void) {
     drive_emergency_off();
-    system_reset();
+    NVIC_SystemReset();
 }
 
 

@@ -106,17 +106,12 @@ static uint32_t fault_;
 
 
 void board_init(void) {
-    putreg32(getreg32(STM32_RCC_APB1ENR) | RCC_APB1ENR_CAN1EN |
-             RCC_APB1ENR_DACEN, STM32_RCC_APB1ENR);
-    putreg32(getreg32(STM32_RCC_APB2ENR) | RCC_APB2ENR_TIM1EN |
-             RCC_APB2ENR_ADC1EN | RCC_APB2ENR_ADC2EN | RCC_APB2ENR_ADC3EN,
-             STM32_RCC_APB2ENR);
+    RCC->APB1ENR |= RCC_APB1ENR_CAN1EN | RCC_APB1ENR_DACEN;
+    RCC->APB2ENR |= RCC_APB2ENR_TIM1EN | RCC_APB2ENR_ADC1EN | RCC_APB2ENR_ADC2EN | RCC_APB2ENR_ADC3EN;
 
     /* CAN from reset; can_init sets it up at the bootloader's bit rate */
-    putreg32(getreg32(STM32_RCC_APB1RSTR) | RCC_APB1RSTR_CAN1RST,
-             STM32_RCC_APB1RSTR);
-    putreg32(getreg32(STM32_RCC_APB1RSTR) & ~RCC_APB1RSTR_CAN1RST,
-             STM32_RCC_APB1RSTR);
+    RCC->APB1RSTR |= RCC_APB1RSTR_CAN1RST;
+    RCC->APB1RSTR &= ~RCC_APB1RSTR_CAN1RST;
     gpio_config(GPIO_CAN1_RX);
     gpio_config(GPIO_CAN1_TX);
 
@@ -150,9 +145,8 @@ void board_init(void) {
 
     /* OC_ADJ: the DRV8302's VDS overcurrent threshold */
     gpio_config(GPIO_OC_ADJ);
-    putreg32(DAC_CR_EN1, STM32_DAC_CR);
-    putreg32(uint32_t(BOARD_OC_ADJ_V / BOARD_ADC_VREF_V * 4096.0f + 0.5f),
-             STM32_DAC_DHR12R1);
+    DAC1->CR = DAC_CR_EN1;
+    DAC1->DHR12R1 = uint32_t(BOARD_OC_ADJ_V / BOARD_ADC_VREF_V * 4096.0f + 0.5f);
 }
 
 

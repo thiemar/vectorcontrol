@@ -27,33 +27,6 @@ SOFTWARE.
 #include <cfloat>
 #include <cmath>
 
-#if defined(__arm__)
-    #if defined(STM32F302)
-        /* STM32F30X-specific CMSIS defs */
-        #include "cmsis_stm32f302.h"
-    #elif defined(STM32F446)
-        /* STM32F44X-specific CMSIS defs */
-        #include "cmsis_stm32f446.h"
-    #endif
-
-    #include "core_cm4.h"
-#else
-    /*
-    Host build (unit tests): portable equivalents of the Cortex-M4 saturation
-    intrinsics used by the control code.
-    */
-    inline uint32_t __USAT(int32_t val, uint32_t sat) {
-        const int32_t max = int32_t((1u << sat) - 1u);
-        return uint32_t(val < 0 ? 0 : (val > max ? max : val));
-    }
-
-    inline int32_t __SSAT(int32_t val, uint32_t sat) {
-        const int32_t max = int32_t((1u << (sat - 1u)) - 1u);
-        const int32_t min = -max - 1;
-        return val < min ? min : (val > max ? max : val);
-    }
-#endif /* defined(__arm__) */
-
 
 #ifndef M_PI
 #define M_PI 3.141592653589793f

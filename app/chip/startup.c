@@ -29,11 +29,15 @@ entry. The reset handler enables the FPU, sets up the clocks, zeroes .bss,
 copies .data, runs the static constructors and calls main.
 */
 
+#include <stddef.h>
 #include <stdint.h>
 #include "stm32.h"
 
 #define APP_STR_(x) #x
 #define APP_STR(x) APP_STR_(x)
+
+_Static_assert(STM32_TIM1_BDTR_ADDR == TIM1_BASE + offsetof(TIM_TypeDef, BDTR),
+               "the fault handler's TIM1 BDTR address");
 
 /* app.ld */
 extern uint32_t __stack;
@@ -63,7 +67,7 @@ drive shutdown in C (tools/check_fault_vectors.py checks the table).
 void __attribute__((naked, noreturn, used)) app_unhandled_vector(void) {
     __asm volatile (
         "cpsid i\n\t"
-        "ldr r0, =" APP_STR(STM32_TIM1_BDTR) "\n\t"
+        "ldr r0, =" APP_STR(STM32_TIM1_BDTR_ADDR) "\n\t"
         "movs r1, #0\n\t"
         "str r1, [r0]\n\t"
         "ldr r0, =__stack\n\t"
@@ -88,21 +92,22 @@ vector_t app_vectors[STM32_VECTOR_COUNT] = {
     [0 ... STM32_VECTOR_COUNT - 1] = app_unhandled_vector,
     [0] = (vector_t)&__stack,
     [1] = app_reset,
-    [STM32_IRQ_SYSTICK] = stm32_systick,
-    [STM32_IRQ_DRIVE] = STM32_DRIVE_ISR,
-    [STM32_IRQ_CAN1RX0] = stm32_can1rx0,
-    [STM32_IRQ_CAN1RX1] = stm32_can1rx1,
+    [STM32_VECTOR(SysTick_IRQn)] = stm32_systick,
+    [STM32_VECTOR(STM32_IRQ_DRIVE)] = STM32_DRIVE_ISR,
+    [STM32_VECTOR(STM32_IRQ_CAN_RX0)] = stm32_can1rx0,
+    [STM32_VECTOR(STM32_IRQ_CAN_RX1)] = stm32_can1rx1,
 };
 
 #pragma GCC diagnostic pop
 
 
 void app_reset(void) {
-    putreg32((uint32_t)(uintptr_t)app_vectors, SCB_VTOR);
+    SCB->VTOR = (uint32_t)(uintptr_t)app_vectors;
 
-    /* The FPU, before any floating-point instruction */
-    putreg32(getreg32(SCB_CPACR) | SCB_CPACR_CP10_CP11_FULL, SCB_CPACR);
-    __asm volatile("dsb\n\tisb" ::: "memory");
+    /* The FPU (CP10 and CP11, full access), before any floating-point instruction */
+    SCB->CPACR |= (3u << 20) | (3u << 22);
+    __DSB();
+    __ISB();
 
     clock_init();
 

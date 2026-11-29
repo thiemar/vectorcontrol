@@ -31,9 +31,11 @@ endif()
 # The board directory holds everything board-specific: board.h (the configuration header:
 # crystal, parameter flash, pins and the power stage's constants), board.cpp (board_init and
 # the gate driver hooks, app/include/power_stage.h), mubl/ (the µBL board file), and the
-# board's debug files. app/chip/ holds the chip support (stm32.h, start-up, GPIO, NVIC,
-# SysTick) and the application's linker script; app/chip/<chip>/ the family's registers,
-# clocks and flash, and its drive (TIM1, ADC and the control interrupt, app/include/drive.h).
+# board's debug files. app/chip/ holds the chip support (stm32.h, start-up, GPIO, SysTick)
+# and the application's linker script; app/chip/<chip>/ the family's chip.cmake (compiler
+# flags and the CMSIS headers, included by CMakeLists.txt), chip.h (the CMSIS device header
+# and the family's clocks, interrupts and flash), its clocks and flash (system.c), and its
+# drive (TIM1, ADC and the control interrupt, app/include/drive.h).
 set(VC_CONFIG_HEADER "${VC_BOARD_DIR}/board.h")
 set(VC_APP_LINKER_SCRIPT "${VC_ROOT}/app/chip/app.ld")
 set(VC_MUBL_DIR "${VC_ROOT}/third_party/mubl")
@@ -42,6 +44,12 @@ set(VC_MUBL_BOARD_DIR "${VC_BOARD_DIR}/mubl")
 if(NOT EXISTS "${VC_MUBL_DIR}/Makefile")
     message(FATAL_ERROR "third_party/mubl is empty: run git submodule update --init")
 endif()
+foreach(_dir IN LISTS VC_CHIP_INCLUDES)
+    file(GLOB _vc_headers "${_dir}/*.h")
+    if(NOT _vc_headers)
+        message(FATAL_ERROR "${_dir} has no headers: run git submodule update --init")
+    endif()
+endforeach()
 
 # The board's name, board ID and hardware version, from its µBL board file: the image name and
 # the .apj need them here, and the application reads them from the same file (app/src/boot.cpp).
@@ -58,15 +66,11 @@ foreach(_name MUBL_BOARD_NAME MUBL_BOARD_ID MUBL_HW_VERSION_MAJOR MUBL_HW_VERSIO
     endif()
 endforeach()
 
-# The chip, as a definition (STM32F302, STM32F446) for the few places that differ by family
-string(TOUPPER "${VC_CHIP}" VC_CHIP_DEFINE)
-
 # Flags shared by every firmware object. The board configuration header is force-included:
 # its constants are the board's selection for the whole firmware.
 set(VC_FW_FLAGS ${VC_CPU_FLAGS} -fno-common -fmessage-length=0 -ffunction-sections -fdata-sections
-    -D${VC_CHIP_DEFINE} -include "${VC_CONFIG_HEADER}")
-# CMSIS 4 headers use "register", which C++17 deprecates.
-set(VC_FW_CXX_FLAGS -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -Wno-register)
+    -include "${VC_CONFIG_HEADER}")
+set(VC_FW_CXX_FLAGS -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit)
 # -Os, and -O2 for the control interrupt's path (the core and the chip drive). No -ffast-math:
 # the parameter checks rely on NaN comparing false (erased flash reads as NaN), and
 # -fno-math-errno is all the control code needs from it (sqrtf as one instruction).
@@ -82,13 +86,7 @@ set(VC_APP_DEFINES
     NO_RELOC=0
 )
 
-# The chip support: vector table and reset handler, GPIO, NVIC, SysTick and reset, and the
-# family's clocks and flash (app/chip/stm32.h).
-set(VC_CHIP_SOURCES
-    app/chip/startup.c
-    app/chip/stm32.c
-    app/chip/${VC_CHIP}/system.c
-)
+# The chip support (VC_CHIP_SOURCES, from chip.cmake) at the portable code's warning level
 set_source_files_properties(${VC_CHIP_SOURCES} PROPERTIES COMPILE_OPTIONS "${VC_WARNINGS}")
 
 function(vc_firmware_target target opt)
@@ -128,7 +126,6 @@ add_custom_target(vc_memory_ld DEPENDS ${VC_MEMORY_LD})
 
 # The chip drive, the board's file, and the board's extra sources (VC_BOARD_SOURCES in
 # board.cmake: the DRV8305's SPI on the boards that have one)
-set(VC_CHIP_DIR "${VC_ROOT}/app/chip/${VC_CHIP}")
 add_executable(app
     ${VC_CHIP_SOURCES}
     app/chip/${VC_CHIP}/drive.cpp
@@ -153,9 +150,9 @@ set_source_files_properties(app/src/boot.cpp PROPERTIES
 set(VC_APP_NAME "${VECTORCONTROL_BOARD}-app")
 set_target_properties(app PROPERTIES OUTPUT_NAME "${VC_APP_NAME}" SUFFIX .elf)
 vc_firmware_target(app "${VC_APP_OPT}")
-target_include_directories(app PRIVATE "${VC_ROOT}/app/include" "${VC_ROOT}/app/chip"
-                           "${VC_CHIP_DIR}" "${VC_BOARD_DIR}")
-target_compile_definitions(app PRIVATE ${VC_APP_DEFINES})
+target_include_directories(app PRIVATE "${VC_ROOT}/app/include" ${VC_CHIP_INCLUDES}
+                           "${VC_BOARD_DIR}")
+target_compile_definitions(app PRIVATE ${VC_APP_DEFINES} ${VC_CHIP_DEFINES})
 target_link_libraries(app PRIVATE vc_core)
 target_link_options(app PRIVATE ${VC_CPU_FLAGS} ${VC_APP_OPT} -T${VC_APP_LINKER_SCRIPT}
                     -L${CMAKE_BINARY_DIR} -nostartfiles --specs=nano.specs -Wl,--gc-sections

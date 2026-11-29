@@ -66,8 +66,15 @@
 #define CAN_125KBAUD_BS2 0
 #define CAN_125KBAUD_PRESCALER (STM32_PCLK1_HZ/125000/QUANTA)
 
-#define CAN_BTR_LBK_SHIFT 30
 #define CAN_TSR_RQCP_SHFTS    8
+
+/* Debug freeze (MCR bit 16), which the F302's device header leaves out */
+#ifndef CAN_MCR_DBF
+#define CAN_MCR_DBF (1u << 16)
+#endif
+
+/* The 29-bit identifier in a mailbox or filter: STID and EXID together */
+static constexpr uint32_t kExtendedId = CAN_TI0R_STID | CAN_TI0R_EXID;
 
 
 
@@ -125,12 +132,12 @@ int can_init(int freq)
      *  knock down Sleep and raise CAN_MCR_INRQ
      */
 
-    putreg32(CAN_MCR_DBF | CAN_MCR_INRQ, STM32_CAN1_MCR);
+    STM32_CAN->MCR = CAN_MCR_DBF | CAN_MCR_INRQ;
 
     /* Wait until initialization mode is acknowledged */
 
     for (timeout = INAK_TIMEOUT; timeout > 0; timeout--) {
-        if ((getreg32(STM32_CAN1_MSR) & CAN_MSR_INAK) != 0) {
+        if ((STM32_CAN->MSR & CAN_MSR_INAK) != 0) {
             /* We are in initialization mode */
             break;
         }
@@ -144,11 +151,11 @@ int can_init(int freq)
     }
 
 
-    putreg32(bitrates[speedndx] | CAN_Mode_Normal << CAN_BTR_LBK_SHIFT, STM32_CAN1_BTR);
-    putreg32(CAN_MCR_ABOM | CAN_MCR_AWUM | CAN_MCR_DBF | CAN_MCR_TXFP, STM32_CAN1_MCR);
+    STM32_CAN->BTR = bitrates[speedndx] | CAN_Mode_Normal << CAN_BTR_LBKM_Pos;
+    STM32_CAN->MCR = CAN_MCR_ABOM | CAN_MCR_AWUM | CAN_MCR_DBF | CAN_MCR_TXFP;
 
     for (timeout = INAK_TIMEOUT; timeout > 0; timeout--) {
-        if ((getreg32(STM32_CAN1_MSR) & CAN_MSR_INAK) == 0) {
+        if ((STM32_CAN->MSR & CAN_MSR_INAK) == 0) {
             /* We are in initialization mode */
             break;
         }
@@ -160,17 +167,17 @@ int can_init(int freq)
 
     /* Received frames by interrupt, below the control interrupt's priority */
     rx_head_ = rx_tail_ = rx_dropped_ = 0u;
-    putreg32(CAN_IER_FMPIE0 | CAN_IER_FMPIE1, STM32_CAN1_IER);
-    nvic_priority(STM32_IRQ_CAN1RX0, NVIC_PRIORITY_DEFAULT);
-    nvic_priority(STM32_IRQ_CAN1RX1, NVIC_PRIORITY_DEFAULT);
-    nvic_enable(STM32_IRQ_CAN1RX0);
-    nvic_enable(STM32_IRQ_CAN1RX1);
+    STM32_CAN->IER = CAN_IER_FMPIE0 | CAN_IER_FMPIE1;
+    NVIC_SetPriority(STM32_IRQ_CAN_RX0, NVIC_PRIORITY_DEFAULT);
+    NVIC_SetPriority(STM32_IRQ_CAN_RX1, NVIC_PRIORITY_DEFAULT);
+    NVIC_EnableIRQ(STM32_IRQ_CAN_RX0);
+    NVIC_EnableIRQ(STM32_IRQ_CAN_RX1);
     return 0;
 }
 
 
 bool can_is_ready(uint8_t mailbox) {
-    return getreg32(STM32_CAN1_TSR) & (CAN_TSR_TME0 << mailbox);
+    return STM32_CAN->TSR & (CAN_TSR_TME0 << mailbox);
 }
 
 
@@ -185,47 +192,46 @@ void can_tx(
     memcpy(data, message, sizeof(data));
 
     uint32_t mask = CAN_TSR_TME0 << mailbox;
-    while ((getreg32(STM32_CAN1_TSR) & mask) == 0);
+    while ((STM32_CAN->TSR & mask) == 0);
 
     /*
      * To allow detection of completion  - Set the LEC to
      * 'No error' state off all 1s
      */
 
-    putreg32(CAN_ESR_LEC_MASK, STM32_CAN1_ESR);
+    STM32_CAN->ESR = CAN_ESR_LEC;
 
-    putreg32(length & CAN_TDTR_DLC_MASK, STM32_CAN1_TDTR(mailbox));
-    putreg32(data[0], STM32_CAN1_TDLR(mailbox));
-    putreg32(data[1], STM32_CAN1_TDHR(mailbox));
-    putreg32((message_id << CAN_TIR_EXID_SHIFT) | CAN_TIR_IDE | CAN_TIR_TXRQ,
-         STM32_CAN1_TIR(mailbox));
+    STM32_CAN->sTxMailBox[mailbox].TDTR = length & CAN_TDT0R_DLC;
+    STM32_CAN->sTxMailBox[mailbox].TDLR = data[0];
+    STM32_CAN->sTxMailBox[mailbox].TDHR = data[1];
+    STM32_CAN->sTxMailBox[mailbox].TIR = (message_id << CAN_TI0R_EXID_Pos) | CAN_TI0R_IDE |
+                                         CAN_TI0R_TXRQ;
 }
 
 
 static void can_drain_fifo_(uint32_t fifo) {
-    const uint32_t rfr = fifo ? STM32_CAN1_RF1R : STM32_CAN1_RF0R;
+    /* RF1R has RF0R's layout */
+    volatile uint32_t* const rfr = fifo ? &STM32_CAN->RF1R : &STM32_CAN->RF0R;
 
-    while (getreg32(rfr) & CAN_RFR_FMP_MASK) {
+    while (*rfr & CAN_RF0R_FMP0) {
         const uint32_t head = rx_head_;
         if (head - rx_tail_ < CAN_RX_QUEUE_LENGTH) {
             struct can_rx_frame_t& f = rx_queue_[head % CAN_RX_QUEUE_LENGTH];
-            f.id = (getreg32(STM32_CAN1_RIR(fifo)) & CAN_RIR_EXID_MASK) >>
-                   CAN_RIR_EXID_SHIFT;
-            f.dlc = (getreg32(STM32_CAN1_RDTR(fifo)) & CAN_RDTR_DLC_MASK) >>
-                    CAN_RDTR_DLC_SHIFT;
-            f.data[0] = getreg32(STM32_CAN1_RDLR(fifo));
-            f.data[1] = getreg32(STM32_CAN1_RDHR(fifo));
+            f.id = (STM32_CAN->sFIFOMailBox[fifo].RIR & kExtendedId) >> CAN_RI0R_EXID_Pos;
+            f.dlc = (STM32_CAN->sFIFOMailBox[fifo].RDTR & CAN_RDT0R_DLC) >> CAN_RDT0R_DLC_Pos;
+            f.data[0] = STM32_CAN->sFIFOMailBox[fifo].RDLR;
+            f.data[1] = STM32_CAN->sFIFOMailBox[fifo].RDHR;
             asm volatile ("" ::: "memory");
             rx_head_ = head + 1u;
         } else {
             rx_dropped_ = rx_dropped_ + 1u;
         }
         /* Release the FIFO entry */
-        putreg32(CAN_RFR_RFOM, rfr);
+        *rfr = CAN_RF0R_RFOM0;
     }
     /* A frame lost in hardware, before the interrupt ran */
-    if (getreg32(rfr) & CAN_RFR_FOVR) {
-        putreg32(CAN_RFR_FOVR, rfr);
+    if (*rfr & CAN_RF0R_FOVR0) {
+        *rfr = CAN_RF0R_FOVR0;
         rx_dropped_ = rx_dropped_ + 1u;
     }
 }
@@ -267,7 +273,7 @@ uint32_t can_rx_dropped(void) {
 
 
 int can_free_mailbox(void) {
-    const uint32_t tsr = getreg32(STM32_CAN1_TSR);
+    const uint32_t tsr = STM32_CAN->TSR;
     for (int mailbox = 0; mailbox < 3; mailbox++) {
         if (tsr & (CAN_TSR_TME0 << mailbox)) {
             return mailbox;
@@ -279,7 +285,7 @@ int can_free_mailbox(void) {
 
 bool can_tx_idle(void) {
     const uint32_t empty = CAN_TSR_TME0 | CAN_TSR_TME1 | CAN_TSR_TME2;
-    return (getreg32(STM32_CAN1_TSR) & empty) == empty;
+    return (STM32_CAN->TSR & empty) == empty;
 }
 
 
@@ -296,24 +302,22 @@ void can_set_filter(
     register holds CAN2SB, the first bank of CAN2, which must stay where it
     is (writing zero would give every bank to CAN2).
     */
-    putreg32(getreg32(STM32_CAN1_FMR) | CAN_FMR_FINIT, STM32_CAN1_FMR);
+    STM32_CAN->FMR |= CAN_FMR_FINIT;
     /* Disable this filter while it changes */
-    putreg32(getreg32(STM32_CAN1_FA1R) & ~bit, STM32_CAN1_FA1R);
+    STM32_CAN->FA1R &= ~bit;
     /* One 32-bit filter in identifier-and-mask mode, extended frames */
-    putreg32(getreg32(STM32_CAN1_FS1R) | bit, STM32_CAN1_FS1R);
-    putreg32(getreg32(STM32_CAN1_FM1R) & ~bit, STM32_CAN1_FM1R);
-    putreg32(((id & 0x1FFFFFFFu) << CAN_RIR_EXID_SHIFT) | CAN_RIR_IDE,
-             STM32_CAN1_FIR(bank, 1));
-    putreg32(((mask & 0x1FFFFFFFu) << CAN_RIR_EXID_SHIFT) | CAN_RIR_IDE,
-             STM32_CAN1_FIR(bank, 2));
+    STM32_CAN->FS1R |= bit;
+    STM32_CAN->FM1R &= ~bit;
+    STM32_CAN->sFilterRegister[bank].FR1 = ((id & 0x1FFFFFFFu) << CAN_RI0R_EXID_Pos) | CAN_RI0R_IDE;
+    STM32_CAN->sFilterRegister[bank].FR2 = ((mask & 0x1FFFFFFFu) << CAN_RI0R_EXID_Pos) | CAN_RI0R_IDE;
 
     if (fifo) {
-        putreg32(getreg32(STM32_CAN1_FFA1R) | bit, STM32_CAN1_FFA1R);
+        STM32_CAN->FFA1R |= bit;
     } else {
-        putreg32(getreg32(STM32_CAN1_FFA1R) & ~bit, STM32_CAN1_FFA1R);
+        STM32_CAN->FFA1R &= ~bit;
     }
 
-    putreg32(getreg32(STM32_CAN1_FA1R) | bit, STM32_CAN1_FA1R);
-    putreg32(getreg32(STM32_CAN1_FMR) & ~CAN_FMR_FINIT, STM32_CAN1_FMR);
+    STM32_CAN->FA1R |= bit;
+    STM32_CAN->FMR &= ~CAN_FMR_FINIT;
 }
 

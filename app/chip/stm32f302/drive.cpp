@@ -66,6 +66,13 @@ static_assert(BOARD_DEAD_TIME_NS == 0u,
 #define DRIVE_ADC_TEMP_CHANNEL 16u
 #define DRIVE_TRIGGER_TIM1_TRGO2 8u     /* JEXTSEL for ADC1 injected */
 
+/* Output compare modes (OCxM) and sample times (SMPx), in ADC cycles */
+static constexpr uint32_t kOcPwm1 = 6u;
+static constexpr uint32_t kOcPwm2 = 7u;
+static constexpr uint32_t kSmp7p5 = 3u;
+static constexpr uint32_t kSmp61p5 = 5u;
+static constexpr uint32_t kSmp181p5 = 6u;
+
 static constexpr uint32_t kPeriodTicks = DRIVE_TIM_HZ / BOARD_PWM_FREQUENCY_HZ;
 static_assert(kPeriodTicks * BOARD_PWM_FREQUENCY_HZ == DRIVE_TIM_HZ &&
               !(kPeriodTicks & 1u), "a whole, even number of ticks per period");
@@ -131,7 +138,7 @@ static float temp_degc_;
 
 
 static inline void drive_outputs_(bool on) {
-    putreg32(on ? ATIM_BDTR_MOE : 0u, STM32_TIM1_BDTR);
+    TIM1->BDTR = on ? TIM_BDTR_MOE : 0u;
 }
 
 
@@ -211,16 +218,16 @@ extern "C" void stm32_adc12(void) {
     struct drive_isr_t& d = isr_;
     const uint32_t start = hal_cycles();
 
-    const int32_t a = int16_t(getreg32(STM32_ADC1_JDR1));
-    const int32_t b = int16_t(getreg32(STM32_ADC1_JDR2));
-    const int32_t c = int16_t(getreg32(STM32_ADC1_JDR3));
-    const uint32_t vbus_lsb = getreg32(STM32_ADC1_JDR4);
-    putreg32(ADC_INT_JEOS, STM32_ADC1_ISR);
+    const int32_t a = int16_t(ADC1->JDR1);
+    const int32_t b = int16_t(ADC1->JDR2);
+    const int32_t c = int16_t(ADC1->JDR3);
+    const uint32_t vbus_lsb = ADC1->JDR4;
+    ADC1->ISR = ADC_ISR_JEOS;
 
     /* The first sample after the UEV: the last step's duties are in force */
-    const bool step = getreg32(STM32_TIM1_SR) & ATIM_SR_UIF;
+    const bool step = TIM1->SR & TIM_SR_UIF;
     if (LIKELY(step)) {
-        putreg32(~ATIM_SR_UIF, STM32_TIM1_SR);
+        TIM1->SR = ~TIM_SR_UIF;
         d.skip = d.skip_next;
     }
 
@@ -272,15 +279,15 @@ extern "C" void stm32_adc12(void) {
 
     int32_t ccr4, ccr6;
     drive_sample_point_(m, ccr4, ccr6);
-    putreg32(drive_compare_(m.ticks[0]), STM32_TIM1_CCR1);
-    putreg32(drive_compare_(m.ticks[1]), STM32_TIM1_CCR2);
-    putreg32(drive_compare_(m.ticks[2]), STM32_TIM1_CCR3);
-    putreg32(uint32_t(ccr4), STM32_TIM1_CCR4);
-    putreg32(uint32_t(ccr6), STM32_TIM1_CCR6);
+    TIM1->CCR1 = drive_compare_(m.ticks[0]);
+    TIM1->CCR2 = drive_compare_(m.ticks[1]);
+    TIM1->CCR3 = drive_compare_(m.ticks[2]);
+    TIM1->CCR4 = uint32_t(ccr4);
+    TIM1->CCR6 = uint32_t(ccr6);
     d.skip_next = m.max_phase;
 
     /* Past the next UEV: these duties load a period late */
-    if (UNLIKELY(getreg32(STM32_TIM1_SR) & ATIM_SR_UIF)) {
+    if (UNLIKELY(TIM1->SR & TIM_SR_UIF)) {
         d.overruns = d.overruns + 1u;
     }
 
@@ -304,90 +311,83 @@ static void drive_delay_us_(uint32_t us) {
 
 static void drive_init_timer_(void) {
     /* Centre-aligned mode 1, no prescaler */
-    putreg32(ATIM_CR1_CENTER1, STM32_TIM1_CR1);
-    putreg32(0u, STM32_TIM1_PSC);
-    putreg32(uint32_t(kTop), STM32_TIM1_ARR);
-    putreg32(2u * BOARD_CONTROL_DIV - 1u, STM32_TIM1_RCR);
+    TIM1->CR1 = TIM_CR1_CMS_0;
+    TIM1->PSC = 0u;
+    TIM1->ARR = uint32_t(kTop);
+    TIM1->RCR = 2u * BOARD_CONTROL_DIV - 1u;
 
-    putreg32(ATIM_CCMR1_OC1PE | (ATIM_CCMR_MODE_PWM1 << ATIM_CCMR1_OC1M_SHIFT) |
-             ATIM_CCMR1_OC2PE | (ATIM_CCMR_MODE_PWM1 << ATIM_CCMR1_OC2M_SHIFT),
-             STM32_TIM1_CCMR1);
-    putreg32(ATIM_CCMR2_OC3PE | (ATIM_CCMR_MODE_PWM1 << ATIM_CCMR2_OC3M_SHIFT) |
-             ATIM_CCMR2_OC4PE | (ATIM_CCMR_MODE_PWM2 << ATIM_CCMR2_OC4M_SHIFT),
-             STM32_TIM1_CCMR2);
-    putreg32(ATIM_CCMR3_OC6PE | (ATIM_CCMR_MODE_PWM2 << ATIM_CCMR3_OC6M_SHIFT),
-             STM32_TIM1_CCMR3);
+    TIM1->CCMR1 = TIM_CCMR1_OC1PE | (kOcPwm1 << TIM_CCMR1_OC1M_Pos) |
+                  TIM_CCMR1_OC2PE | (kOcPwm1 << TIM_CCMR1_OC2M_Pos);
+    TIM1->CCMR2 = TIM_CCMR2_OC3PE | (kOcPwm1 << TIM_CCMR2_OC3M_Pos) |
+                  TIM_CCMR2_OC4PE | (kOcPwm2 << TIM_CCMR2_OC4M_Pos);
+    TIM1->CCMR3 = TIM_CCMR3_OC6PE | (kOcPwm2 << TIM_CCMR3_OC6M_Pos);
 
     /* The zero vector, and a sample just before the peak */
-    putreg32(uint32_t(kTop / 2), STM32_TIM1_CCR1);
-    putreg32(uint32_t(kTop / 2), STM32_TIM1_CCR2);
-    putreg32(uint32_t(kTop / 2), STM32_TIM1_CCR3);
-    putreg32(uint32_t(kTop - kSampleTicks / 2), STM32_TIM1_CCR4);
-    putreg32(uint32_t(kOff), STM32_TIM1_CCR6);
+    TIM1->CCR1 = uint32_t(kTop / 2);
+    TIM1->CCR2 = uint32_t(kTop / 2);
+    TIM1->CCR3 = uint32_t(kTop / 2);
+    TIM1->CCR4 = uint32_t(kTop - kSampleTicks / 2);
+    TIM1->CCR6 = uint32_t(kOff);
 
     /*
     Outputs 1-3 enabled, active high; MOE off, so the timer does not drive
     them (OSSI = 0) until the bridge is switched on. OC4 and OC6 only make
     the ADC trigger; their pins are not used.
     */
-    putreg32(ATIM_CCER_CC1E | ATIM_CCER_CC2E | ATIM_CCER_CC3E, STM32_TIM1_CCER);
-    putreg32(0u, STM32_TIM1_BDTR);
-    putreg32(ATIM_CR2_MMS_UPDATE | ATIM_CR2_MMS2_CMPOC4R6F, STM32_TIM1_CR2);
+    TIM1->CCER = TIM_CCER_CC1E | TIM_CCER_CC2E | TIM_CCER_CC3E;
+    TIM1->BDTR = 0u;
+    TIM1->CR2 = TIM_CR2_MMS_1 /* TRGO: update */ |
+                (13u << TIM_CR2_MMS2_Pos) /* TRGO2: OC4REF rising or OC6REF falling */;
 
     /*
     Start, then re-initialise: the counter restarts from 0 with the
     repetition counter reloaded, so every UEV comes at the trough
     */
-    putreg32(getreg32(STM32_TIM1_CR1) | ATIM_CR1_CEN, STM32_TIM1_CR1);
-    putreg32(ATIM_EGR_UG, STM32_TIM1_EGR);
-    putreg32(~ATIM_SR_UIF, STM32_TIM1_SR);
+    TIM1->CR1 |= TIM_CR1_CEN;
+    TIM1->EGR = TIM_EGR_UG;
+    TIM1->SR = ~TIM_SR_UIF;
 }
 
 
 static void drive_init_adc_(void) {
     /* Voltage regulator on: 10 us worst case */
-    putreg32((getreg32(STM32_ADC1_CR) & ~ADC_CR_ADVREGEN_MASK) |
-             ADC_CR_ADVREGEN_ENABLED, STM32_ADC1_CR);
+    ADC1->CR = (ADC1->CR & ~ADC_CR_ADVREGEN) | ADC_CR_ADVREGEN_0;
     drive_delay_us_(10u);
 
     /* Independent mode, clocked from HCLK / 1; the temperature sensor on */
-    putreg32(ADC_CCR_DUAL_IND | ADC_CCR_CKMODE_SYNCH_DIV1 | ADC_CCR_TSEN,
-             STM32_ADC12_CCR);
+    ADC1_COMMON->CCR = ADC_CCR_CKMODE_0 /* HCLK / 1 */ | ADC_CCR_TSEN;   /* DUAL 0: independent */
 
     /* Single conversions, 12 bits right-aligned, software trigger */
-    putreg32(ADC_CFGR_RES_12BIT, STM32_ADC1_CFGR);
+    ADC1->CFGR = 0u;                            /* RES 0: 12 bits */
 
     /* Calibrate (single-ended), then wait a little (errata ES0255 2.2.4) */
-    putreg32(getreg32(STM32_ADC1_CR) | ADC_CR_ADCAL, STM32_ADC1_CR);
-    while (getreg32(STM32_ADC1_CR) & ADC_CR_ADCAL);
+    ADC1->CR |= ADC_CR_ADCAL;
+    while (ADC1->CR & ADC_CR_ADCAL);
     drive_delay_us_(1u);
 
-    putreg32(getreg32(STM32_ADC1_CR) | ADC_CR_ADEN, STM32_ADC1_CR);
-    while (!(getreg32(STM32_ADC1_ISR) & ADC_INT_ARDY));
+    ADC1->CR |= ADC_CR_ADEN;
+    while (!(ADC1->ISR & ADC_ISR_ADRDY));
 
     static_assert(BOARD_ADC_PHASE_A_CHANNEL < 10u &&
                   BOARD_ADC_PHASE_B_CHANNEL < 10u &&
                   BOARD_ADC_PHASE_C_CHANNEL < 10u &&
                   BOARD_ADC_VBUS_CHANNEL < 10u, "channels in SMPR1");
-    putreg32((ADC_SMPR_7p5 << (BOARD_ADC_PHASE_A_CHANNEL * 3u)) |
-             (ADC_SMPR_7p5 << (BOARD_ADC_PHASE_B_CHANNEL * 3u)) |
-             (ADC_SMPR_7p5 << (BOARD_ADC_PHASE_C_CHANNEL * 3u)) |
-             (ADC_SMPR_61p5 << (BOARD_ADC_VBUS_CHANNEL * 3u)),
-             STM32_ADC1_SMPR1);
-    putreg32(ADC_SMPR_181p5 << ((DRIVE_ADC_TEMP_CHANNEL - 10u) * 3u),
-             STM32_ADC1_SMPR2);
+    ADC1->SMPR1 = (kSmp7p5 << (BOARD_ADC_PHASE_A_CHANNEL * 3u)) |
+                  (kSmp7p5 << (BOARD_ADC_PHASE_B_CHANNEL * 3u)) |
+                  (kSmp7p5 << (BOARD_ADC_PHASE_C_CHANNEL * 3u)) |
+                  (kSmp61p5 << (BOARD_ADC_VBUS_CHANNEL * 3u));
+    ADC1->SMPR2 = kSmp181p5 << ((DRIVE_ADC_TEMP_CHANNEL - 10u) * 3u);
 
     /* Regular: the temperature sensor, one conversion */
-    putreg32(DRIVE_ADC_TEMP_CHANNEL << ADC_SQR1_SQ1_SHIFT, STM32_ADC1_SQR1);
+    ADC1->SQR1 = DRIVE_ADC_TEMP_CHANNEL << ADC_SQR1_SQ1_Pos;
 
     /* Injected: A, B, C, Vbus; the trigger off until the offsets are known */
-    putreg32(ADC_JSQR_JL(4) | ADC_JSQR_JEXTSEL(DRIVE_TRIGGER_TIM1_TRGO2) |
-             ADC_JSQR_JEXTEN_NONE |
-             ADC_JSQR_JSQ1(BOARD_ADC_PHASE_A_CHANNEL) |
-             ADC_JSQR_JSQ2(BOARD_ADC_PHASE_B_CHANNEL) |
-             ADC_JSQR_JSQ3(BOARD_ADC_PHASE_C_CHANNEL) |
-             ADC_JSQR_JSQ4(BOARD_ADC_VBUS_CHANNEL),
-             STM32_ADC1_JSQR);
+    ADC1->JSQR = ((4u - 1u) << ADC_JSQR_JL_Pos) |
+                 (DRIVE_TRIGGER_TIM1_TRGO2 << ADC_JSQR_JEXTSEL_Pos) |   /* JEXTEN 0: none yet */
+                 (BOARD_ADC_PHASE_A_CHANNEL << ADC_JSQR_JSQ1_Pos) |
+                 (BOARD_ADC_PHASE_B_CHANNEL << ADC_JSQR_JSQ2_Pos) |
+                 (BOARD_ADC_PHASE_C_CHANNEL << ADC_JSQR_JSQ3_Pos) |
+                 (BOARD_ADC_VBUS_CHANNEL << ADC_JSQR_JSQ4_Pos);
 }
 
 
@@ -396,14 +396,14 @@ static float drive_temperature_raw_(void) {
     /* Calibration at 30 and 110 degC, 3.3 V (STM32F302x8 datasheet) */
     const float cal_30 = float(*(volatile const uint16_t*)0x1FFFF7B8u);
     const float cal_110 = float(*(volatile const uint16_t*)0x1FFFF7C2u);
-    const float raw = float(getreg32(STM32_ADC1_DR));
-    putreg32(getreg32(STM32_ADC1_CR) | ADC_CR_ADSTART, STM32_ADC1_CR);
+    const float raw = float(ADC1->DR);
+    ADC1->CR |= ADC_CR_ADSTART;
     return 30.0f + (raw - cal_30) * (80.0f / (cal_110 - cal_30));
 }
 
 
 float drive_temperature_degc(void) {
-    if (getreg32(STM32_ADC1_ISR) & ADC_INT_EOC) {
+    if (ADC1->ISR & ADC_ISR_EOC) {
         temp_degc_ += (drive_temperature_raw_() - temp_degc_) * (1.0f / 64.0f);
     }
     return temp_degc_;
@@ -419,31 +419,32 @@ from their first readings.
 static void drive_calibrate_(void) {
     uint32_t sum[4] = {0u, 0u, 0u, 0u};
 
-    putreg32(ADC_INT_JEOS, STM32_ADC1_ISR);
+    ADC1->ISR = ADC_ISR_JEOS;
     for (uint32_t k = 0; k < 4096u; k++) {
-        putreg32(getreg32(STM32_ADC1_CR) | ADC_CR_JADSTART, STM32_ADC1_CR);
-        while (!(getreg32(STM32_ADC1_ISR) & ADC_INT_JEOS));
-        putreg32(ADC_INT_JEOS, STM32_ADC1_ISR);
-        sum[0] += getreg32(STM32_ADC1_JDR1);
-        sum[1] += getreg32(STM32_ADC1_JDR2);
-        sum[2] += getreg32(STM32_ADC1_JDR3);
-        sum[3] += getreg32(STM32_ADC1_JDR4);
+        ADC1->CR |= ADC_CR_JADSTART;
+        while (!(ADC1->ISR & ADC_ISR_JEOS));
+        ADC1->ISR = ADC_ISR_JEOS;
+        sum[0] += ADC1->JDR1;
+        sum[1] += ADC1->JDR2;
+        sum[2] += ADC1->JDR3;
+        sum[3] += ADC1->JDR4;
     }
-    while (getreg32(STM32_ADC1_CR) & ADC_CR_JADSTART);
+    while (ADC1->CR & ADC_CR_JADSTART);
 
     const uint32_t channel[3] = {BOARD_ADC_PHASE_A_CHANNEL,
                                  BOARD_ADC_PHASE_B_CHANNEL,
                                  BOARD_ADC_PHASE_C_CHANNEL};
-    const uint32_t ofr[3] = {STM32_ADC1_OFR1, STM32_ADC1_OFR2, STM32_ADC1_OFR3};
+    /* OFR2 and OFR3 have OFR1's layout */
+    volatile uint32_t* const ofr[3] = {&ADC1->OFR1, &ADC1->OFR2, &ADC1->OFR3};
     for (uint32_t p = 0; p < 3u; p++) {
-        putreg32(ADC_OFR_OFFSETY_EN | ADC_OFR_OFFSETY_CH(channel[p]) |
-                 ADC_OFR_OFFSETY((sum[p] + 2048u) >> 12u), ofr[p]);
+        *ofr[p] = ADC_OFR1_OFFSET1_EN | (channel[p] << ADC_OFR1_OFFSET1_CH_Pos) |
+                  ((sum[p] + 2048u) >> 12u);
     }
     isr_.vbus_v = float(sum[3]) * (kVoltsPerLsb / 4096.0f);
     isr_.inv_vbus = 1.0f / std::max(isr_.vbus_v, 1.0f);
 
-    putreg32(getreg32(STM32_ADC1_CR) | ADC_CR_ADSTART, STM32_ADC1_CR);
-    while (!(getreg32(STM32_ADC1_ISR) & ADC_INT_EOC));
+    ADC1->CR |= ADC_CR_ADSTART;
+    while (!(ADC1->ISR & ADC_ISR_EOC));
     temp_degc_ = drive_temperature_raw_();
 }
 
@@ -476,12 +477,11 @@ void drive_start(MotorControl& core) {
     }
 
     /* Hardware triggers from TIM1_TRGO2 from now on, the interrupt at each */
-    putreg32((getreg32(STM32_ADC1_JSQR) & ~ADC_JSQR_JEXTEN_MASK) |
-             ADC_JSQR_JEXTEN_RISING, STM32_ADC1_JSQR);
-    putreg32(ADC_INT_JEOS, STM32_ADC1_ISR);
-    putreg32(ADC_INT_JEOS, STM32_ADC1_IER);
-    nvic_priority(STM32_IRQ_ADC12, NVIC_PRIORITY_HIGHEST);
-    nvic_enable(STM32_IRQ_ADC12);
-    putreg32(~ATIM_SR_UIF, STM32_TIM1_SR);
-    putreg32(getreg32(STM32_ADC1_CR) | ADC_CR_JADSTART, STM32_ADC1_CR);
+    ADC1->JSQR = (ADC1->JSQR & ~ADC_JSQR_JEXTEN) | ADC_JSQR_JEXTEN_0;
+    ADC1->ISR = ADC_ISR_JEOS;
+    ADC1->IER = ADC_IER_JEOSIE;
+    NVIC_SetPriority(STM32_IRQ_DRIVE, NVIC_PRIORITY_HIGHEST);
+    NVIC_EnableIRQ(STM32_IRQ_DRIVE);
+    TIM1->SR = ~TIM_SR_UIF;
+    ADC1->CR |= ADC_CR_JADSTART;
 }

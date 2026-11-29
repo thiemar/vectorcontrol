@@ -42,18 +42,13 @@ static Drv8305Gate gate_(drv8305_miniquad_1_0_settings, drv8305_spi_read,
 
 
 void board_init(void) {
-    putreg32(getreg32(STM32_RCC_AHBENR) | RCC_AHBENR_IOPAEN |
-             RCC_AHBENR_IOPBEN | RCC_AHBENR_ADC12EN, STM32_RCC_AHBENR);
-    putreg32(getreg32(STM32_RCC_APB1ENR) | RCC_APB1ENR_CAN1EN |
-             RCC_APB1ENR_SPI3EN, STM32_RCC_APB1ENR);
-    putreg32(getreg32(STM32_RCC_APB2ENR) | RCC_APB2ENR_TIM1EN |
-             RCC_APB2ENR_SYSCFGEN, STM32_RCC_APB2ENR);
+    RCC->AHBENR |= RCC_AHBENR_GPIOAEN | RCC_AHBENR_GPIOBEN | RCC_AHBENR_ADC1EN;
+    RCC->APB1ENR |= RCC_APB1ENR_CANEN | RCC_APB1ENR_SPI3EN;
+    RCC->APB2ENR |= RCC_APB2ENR_TIM1EN | RCC_APB2ENR_SYSCFGEN;
 
     /* CAN from reset; can_init sets it up at the bootloader's bit rate */
-    putreg32(getreg32(STM32_RCC_APB1RSTR) | RCC_APB1RSTR_CAN1RST,
-             STM32_RCC_APB1RSTR);
-    putreg32(getreg32(STM32_RCC_APB1RSTR) & ~RCC_APB1RSTR_CAN1RST,
-             STM32_RCC_APB1RSTR);
+    RCC->APB1RSTR |= RCC_APB1RSTR_CANRST;
+    RCC->APB1RSTR &= ~RCC_APB1RSTR_CANRST;
     gpio_config(GPIO_CAN_RX);
     gpio_config(GPIO_CAN_TX);
 
